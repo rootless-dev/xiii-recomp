@@ -1,5 +1,6 @@
 mod analysis;
 mod audio;
+mod audio_test;
 mod cpu;
 mod d3d8;
 mod disc;
@@ -32,6 +33,8 @@ const USAGE: &str = "usage:
   xiii-recomp load <game-dir>                map the game modules and show the load map
   xiii-recomp lift <file>                    lift every function of a DLL and report coverage
   xiii-recomp window-test [seconds]          open a test window and print the input it receives
+  xiii-recomp audio-test                     play a short, quiet tone sweep and pan test through
+                                             waveOut and DirectSound (XIII_AUDIO=null: no device)
   xiii-recomp run <game-dir> [options] [-- <game arguments>]
                                              recompile the game and run it
       --trace          log host import calls with arguments and results (stderr)
@@ -79,6 +82,7 @@ fn run(args: &[String]) -> Result<()> {
         ["lift", file] => lift_survey(Path::new(file)),
         ["window-test"] => window_test::run(5),
         ["window-test", seconds] => window_test::run(seconds.parse()?),
+        ["audio-test"] => audio_test::run(),
         ["run", game, rest @ ..] => run_game(Path::new(game), rest),
         _ => bail!("{USAGE}"),
     }
