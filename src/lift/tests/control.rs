@@ -218,8 +218,13 @@ fn flags_cross_direct_jump_exits_and_flag_returning_calls() {
         blocks: vec![super::Block { start: caller.0, end: caller.1 }],
     };
     let tables = std::collections::HashMap::new();
-    let input =
-        super::LiftInput { function: &input_function, code: &m.mem, code_base: 0, switch_tables: &tables };
+    let input = super::LiftInput {
+        function: &input_function,
+        code: &m.mem,
+        code_base: 0,
+        switch_tables: &tables,
+        resume_points: &[],
+    };
     assert_eq!(super::super::flag_returning_call_targets(&input).unwrap(), vec![F3]);
     m.flag_returning.push(F3);
     let f = m.lift(&[caller, reads_cf, compares])[0];

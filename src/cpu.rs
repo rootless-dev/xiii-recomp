@@ -13,6 +13,12 @@
 //! arguments from the guest stack, write the result to `EAX` and pop the
 //! return address (and, for stdcall, the arguments) before returning.
 //!
+//! Every return, guest or host, records the popped return address in
+//! `ret_addr` and the slot it came from in `ret_slot`. Guest code can leave
+//! a function without returning to its caller (C++ `catch` continuations,
+//! `longjmp`, SEH `__except` blocks); the caller detects that because
+//! `ret_addr` is not its own return address and asks the runtime what to do.
+//!
 //! Guest memory is one contiguous host mapping; guest address `a` lives at
 //! host address `cpu.mem_base + a`.
 
@@ -25,12 +31,19 @@ pub const EBP: usize = 5;
 pub const ESI: usize = 6;
 pub const EDI: usize = 7;
 
+// EFLAGS bits, for host code that inspects or builds guest flags.
+#[allow(dead_code)]
 pub const FLAG_CF: u32 = 1 << 0;
+#[allow(dead_code)]
 pub const FLAG_PF: u32 = 1 << 2;
+#[allow(dead_code)]
 pub const FLAG_AF: u32 = 1 << 4;
+#[allow(dead_code)]
 pub const FLAG_ZF: u32 = 1 << 6;
+#[allow(dead_code)]
 pub const FLAG_SF: u32 = 1 << 7;
 pub const FLAG_DF: u32 = 1 << 10;
+#[allow(dead_code)]
 pub const FLAG_OF: u32 = 1 << 11;
 
 #[repr(C)]
@@ -57,6 +70,18 @@ pub struct Cpu {
     /// Host process state (`win32::Process`) that host imports run against;
     /// null until the runtime attaches the CPU to a process.
     pub process: *const std::ffi::c_void,
+    /// Return address popped by the last guest `ret` or host import return.
+    /// A lifted call site compares it with its own return address to tell a
+    /// normal return from a non-local transfer (see `crate::runtime`).
+    pub ret_addr: u32,
+    /// Guest stack address that return address was popped from.
+    pub ret_slot: u32,
+    /// Guest address a lifted function continues at when the runtime asks
+    /// it to resume one of its blocks.
+    pub resume_eip: u32,
+    /// Per-thread runtime state (`runtime::ThreadState`); null outside the
+    /// runtime.
+    pub thread: *mut std::ffi::c_void,
 }
 
 impl Cpu {
@@ -75,6 +100,10 @@ impl Cpu {
             mm: [0; 8],
             xmm: [[0; 16]; 8],
             process: std::ptr::null(),
+            ret_addr: 0,
+            ret_slot: 0,
+            resume_eip: 0,
+            thread: std::ptr::null_mut(),
         }
     }
 }

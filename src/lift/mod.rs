@@ -126,6 +126,11 @@ pub struct LiftInput<'a> {
     /// Switch jump tables: address of the indirect `jmp` to the targets of
     /// its table, in table order (entry `i` is the target for index `i`).
     pub switch_tables: &'a HashMap<u32, Vec<u32>>,
+    /// Block starts where the runtime may ask the function to continue
+    /// after a non-local transfer into its frame (C++ catch continuations:
+    /// addresses the code takes). Addresses that are not instruction starts
+    /// of the function are ignored.
+    pub resume_points: &'a [u32],
 }
 
 /// What happened while translating one function.
@@ -176,6 +181,78 @@ pub struct Lifted {
     pub report: LiftReport,
     /// Bytes of host machine code.
     pub code_size: u32,
+    pub meta: CodeMeta,
+}
+
+/// Where a register saved by a function's prologue lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedReg {
+    /// Hardware register number.
+    pub reg: u8,
+    /// True for a floating-point/vector register.
+    pub float: bool,
+    /// Byte offset of the slot from the frame pointer.
+    pub fp_offset: i32,
+}
+
+/// How to leave a function's host frame from the middle of its body,
+/// derived from Cranelift's unwind information.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameInfo {
+    /// The function sets up a frame record (saved FP and LR at `[fp]`).
+    /// Without one, the return address is still in the link register.
+    pub has_frame: bool,
+    /// Callee-saved registers the prologue stores, with their slots.
+    pub saved: Vec<SavedReg>,
+}
+
+/// Facts about the machine code of one lifted function.
+#[derive(Clone, Debug, Default)]
+pub struct CodeMeta {
+    /// `(host code offset, guest address)` of each run of host code
+    /// translated from one guest instruction, sorted by offset.
+    pub srclocs: Vec<(u32, u32)>,
+    pub frame: FrameInfo,
+}
+
+impl CodeMeta {
+    /// Guest instruction the host code at `offset` belongs to.
+    pub fn guest_address(&self, offset: u32) -> Option<u32> {
+        let i = self.srclocs.partition_point(|&(start, _)| start <= offset);
+        i.checked_sub(1).map(|i| self.srclocs[i].1)
+    }
+
+    fn from_compiled(ctx: &Context) -> CodeMeta {
+        use cranelift_codegen::isa::unwind::UnwindInst;
+        let Some(code) = ctx.compiled_code() else { return CodeMeta::default() };
+        let base = ctx.func.params.base_srcloc();
+        let mut srclocs: Vec<(u32, u32)> = code
+            .buffer
+            .get_srclocs_sorted()
+            .iter()
+            .filter(|s| s.loc.is_rel())
+            .map(|s| (s.start, s.loc.as_rel().expand(base).bits()))
+            .filter(|&(_, eip)| eip != u32::MAX)
+            .collect();
+        srclocs.dedup_by_key(|s| s.1);
+        let mut frame = FrameInfo::default();
+        let mut clobbers_below_fp = 0;
+        for (_, inst) in code.buffer.unwind_info() {
+            match inst {
+                UnwindInst::DefineNewFrame { offset_downward_to_clobbers, .. } => {
+                    frame.has_frame = true;
+                    clobbers_below_fp = *offset_downward_to_clobbers;
+                }
+                UnwindInst::SaveReg { clobber_offset, reg } => frame.saved.push(SavedReg {
+                    reg: reg.hw_enc(),
+                    float: reg.class() != cranelift_codegen::RegClass::Int,
+                    fp_offset: *clobber_offset as i32 - clobbers_below_fp as i32,
+                }),
+                _ => {}
+            }
+        }
+        CodeMeta { srclocs, frame }
+    }
 }
 
 /// Declares `name` as an exported function of `module`, translates `input`
@@ -191,12 +268,12 @@ pub fn lift_into<M: Module>(
 ) -> Result<Lifted> {
     let sig = guest_signature(module);
     let id = module.declare_function(name, Linkage::Export, &sig)?;
-    let (report, code_size) = define_lifted(module, ctx, fctx, id, input, resolver)?;
-    Ok(Lifted { id, report, code_size })
+    let (report, code_size, meta) = define_lifted(module, ctx, fctx, id, input, resolver)?;
+    Ok(Lifted { id, report, code_size, meta })
 }
 
 /// Translates `input` and defines it as the body of the declared function
-/// `id`. Returns the report and the size of the machine code.
+/// `id`. Returns the report, the size of the machine code and its metadata.
 pub fn define_lifted<M: Module>(
     module: &mut M,
     ctx: &mut Context,
@@ -204,7 +281,7 @@ pub fn define_lifted<M: Module>(
     id: FuncId,
     input: &LiftInput,
     resolver: &dyn Resolver,
-) -> Result<(LiftReport, u32)> {
+) -> Result<(LiftReport, u32, CodeMeta)> {
     module.clear_context(ctx);
     ctx.func.name = UserFuncName::user(0, id.as_u32());
     let report = translate(module, ctx, fctx, input, resolver)?;
@@ -212,8 +289,9 @@ pub fn define_lifted<M: Module>(
         .define_function(id, ctx)
         .map_err(|e| anyhow!("{:#x}: {e:?}", input.function.entry))?;
     let code_size = ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
+    let meta = CodeMeta::from_compiled(ctx);
     module.clear_context(ctx);
-    Ok((report, code_size))
+    Ok((report, code_size, meta))
 }
 
 /// Defines `id` as a function that reports guest address `entry` to the
@@ -252,6 +330,22 @@ pub fn define_stub<M: Module>(
 /// Cranelift flags used for host code.
 pub const OPT_FLAGS: &[(&str, &str)] = &[("opt_level", "speed")];
 
+/// How to build a [`JitLifter`].
+#[derive(Default)]
+pub struct JitOptions<'a> {
+    /// Symbols that replace or add to the default helpers.
+    pub symbols: &'a [(&'a str, *const u8)],
+    /// Resolves symbols neither defined in this JIT nor listed in
+    /// `symbols` when the JIT is finalized.
+    pub lookup: Option<Box<dyn Fn(&str) -> Option<*const u8> + Send>>,
+    /// Size of one contiguous code reservation, so that direct calls between
+    /// the functions of this JIT stay in branch range; `None` lets the JIT
+    /// map memory as it goes.
+    pub arena: Option<usize>,
+    /// Run Cranelift's IR verifier on every function.
+    pub verify: bool,
+}
+
 /// Lifts guest functions into executable memory of this process.
 pub struct JitLifter {
     module: JITModule,
@@ -268,17 +362,46 @@ impl JitLifter {
     /// A JIT with the default helpers, where `overrides` replace or add
     /// symbols (for example the runtime's own dispatch).
     pub fn with_symbols(overrides: &[(&str, *const u8)]) -> Result<Self> {
-        let mut builder = JITBuilder::with_flags(OPT_FLAGS, cranelift_module::default_libcall_names())
+        Self::with_options(JitOptions { symbols: overrides, verify: true, ..JitOptions::default() })
+    }
+
+    pub fn with_options(options: JitOptions) -> Result<Self> {
+        let mut flags: Vec<(&str, &str)> = OPT_FLAGS.to_vec();
+        if !options.verify {
+            flags.push(("enable_verifier", "false"));
+        }
+        let mut builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
             .context("creating the JIT")?;
         for (name, ptr) in helpers::default_symbols() {
             builder.symbol(name, ptr);
         }
-        for &(name, ptr) in overrides {
+        for &(name, ptr) in options.symbols {
             builder.symbol(name, ptr);
+        }
+        if let Some(lookup) = options.lookup {
+            builder.symbol_lookup_fn(lookup);
+        }
+        if let Some(size) = options.arena {
+            let arena = cranelift_jit::ArenaMemoryProvider::new_with_size(size)
+                .map_err(|e| anyhow!("reserving {size:#x} bytes of JIT memory: {e}"))?;
+            builder.memory_provider(Box::new(arena));
         }
         let module = JITModule::new(builder);
         let ctx = module.make_context();
         Ok(JitLifter { module, ctx, fctx: FunctionBuilderContext::new() })
+    }
+
+    /// Declares `name` as a function this JIT will define, so that calls
+    /// to it from functions lifted here are direct.
+    pub fn declare(&mut self, name: &str) -> Result<FuncId> {
+        let sig = guest_signature(&self.module);
+        Ok(self.module.declare_function(name, Linkage::Export, &sig)?)
+    }
+
+    /// Address of a function defined in this JIT, before or after
+    /// [`Self::finalize`]. The code is only runnable after it.
+    pub fn address(&self, id: FuncId) -> *const u8 {
+        self.module.get_address(&cranelift_module::ModuleRelocTarget::user(0, id.as_u32()))
     }
 
     /// Translates and compiles one function under `name`.
@@ -294,7 +417,7 @@ impl JitLifter {
             define_lifted(module, ctx, fctx, id, input, resolver)
         }));
         let error = match outcome {
-            Ok(Ok((report, code_size))) => return Ok(Lifted { id, report, code_size }),
+            Ok(Ok((report, code_size, meta))) => return Ok(Lifted { id, report, code_size, meta }),
             Ok(Err(e)) => e,
             Err(panic) => {
                 let message = panic

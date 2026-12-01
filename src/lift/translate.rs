@@ -37,6 +37,9 @@ pub(super) const OFF_FPU_TAGS: i32 = offset_of!(Cpu, fpu_tags) as i32;
 pub(super) const OFF_MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
 pub(super) const OFF_MM: i32 = offset_of!(Cpu, mm) as i32;
 pub(super) const OFF_XMM: i32 = offset_of!(Cpu, xmm) as i32;
+pub(super) const OFF_RET_ADDR: i32 = offset_of!(Cpu, ret_addr) as i32;
+pub(super) const OFF_RET_SLOT: i32 = offset_of!(Cpu, ret_slot) as i32;
+pub(super) const OFF_RESUME_EIP: i32 = offset_of!(Cpu, resume_eip) as i32;
 
 /// Arithmetic flags with their EFLAGS bit positions.
 const FLAG_BITS: [(u8, u32); 6] = [(CF, 0), (PF, 2), (AF, 4), (ZF, 6), (SF, 7), (OF, 11)];
@@ -118,6 +121,15 @@ pub(super) struct Tr<'a, M: Module> {
     /// Flags the current instruction must produce.
     pub need: u8,
     live_after: u8,
+    /// Guest ESP at function entry (the address of its return address).
+    entry_esp: Value,
+    /// Guest entry address of the function.
+    function_entry: u32,
+    /// Resume points that start a block of this function, sorted.
+    resume_points: Vec<u32>,
+    /// Host block that reloads the guest state and continues at
+    /// `cpu.resume_eip`; created on first use.
+    resume_block: Option<Block>,
 }
 
 pub(super) fn translate<M: Module>(
@@ -148,6 +160,11 @@ pub(super) fn translate<M: Module>(
     let cpu = b.block_params(entry)[0];
     let mem = b.ins().load(I64, cpu_flags(), cpu, OFF_MEM_BASE);
     let blocks = cfg.blocks.iter().map(|_| b.create_block()).collect();
+    let mut resume_points: Vec<u32> =
+        input.resume_points.iter().copied().filter(|p| cfg.block_at.contains_key(p)).collect();
+    resume_points.sort_unstable();
+    resume_points.dedup();
+    let entry_esp = b.ins().load(I32, cpu_flags(), cpu, OFF_REGS + 4 * ESP as i32);
     let mut tr = Tr {
         module,
         b,
@@ -170,6 +187,10 @@ pub(super) fn translate<M: Module>(
         next_eip: input.function.entry,
         need: 0,
         live_after: 0,
+        entry_esp,
+        function_entry: input.function.entry,
+        resume_points,
+        resume_block: None,
     };
     tr.run();
     let Tr { b, report, error, .. } = tr;
@@ -213,6 +234,7 @@ impl<'a, M: Module> Tr<'a, M> {
                 self.goto(next);
             }
         }
+        self.emit_resume_block();
         self.b.seal_all_blocks();
     }
 
@@ -220,6 +242,9 @@ impl<'a, M: Module> Tr<'a, M> {
         let ins = &insn.ins;
         self.eip = ins.ip32();
         self.next_eip = ins.next_ip32();
+        // Host code is tagged with the guest instruction it came from, so
+        // that a host fault can be traced back to a guest address.
+        self.b.set_srcloc(ir::SourceLoc::new(self.eip));
         self.live_after = insn.live_after;
         self.need = insn.defs & insn.live_after;
         self.report.instructions += 1;
@@ -609,10 +634,99 @@ impl<'a, M: Module> Tr<'a, M> {
         self.exit();
     }
 
+    /// Indirect jump out of the function: a tail call, a return through a
+    /// jump or a non-local transfer, as the `xiii_jump` helper decides.
     fn tail_dynamic(&mut self, target: Value) {
         self.sync_out(ALL);
+        let entry_esp = self.entry_esp;
+        let dispatch = self.call_helper(helpers::JUMP, &[self.cpu, target, entry_esp]).unwrap();
+        let call = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(dispatch, call, &[], done, &[]);
+        self.b.switch_to_block(call);
         self.call_helper(helpers::DISPATCH, &[self.cpu, target]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
         self.exit();
+    }
+
+    /// After a guest call returned to the host: checks that the callee
+    /// returned to this call site (return address `ret` pushed at `slot`)
+    /// and otherwise lets the runtime decide whether to continue, return
+    /// at once or resume a block of this function.
+    fn check_return(&mut self, ret: u32, slot: Value) {
+        let returned = self.cpu_load(I32, OFF_RET_ADDR);
+        let expected = self.k(I32, ret.into());
+        let normal = self.b.ins().icmp(IntCC::Equal, returned, expected);
+        let cont = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(normal, cont, &[], slow, &[]);
+
+        self.b.switch_to_block(slow);
+        let entry_esp = self.entry_esp;
+        let function = self.k(I32, self.function_entry.into());
+        let action = self
+            .call_helper(helpers::RETURNED, &[self.cpu, expected, slot, entry_esp, function])
+            .unwrap();
+        let leave = self.b.create_block();
+        self.b.set_cold_block(leave);
+        let not_continue = self.b.ins().icmp_imm_s(IntCC::NotEqual, action, helpers::ACTION_CONTINUE);
+        let other = self.b.create_block();
+        self.b.set_cold_block(other);
+        self.b.ins().brif(not_continue, other, &[], cont, &[]);
+        self.b.switch_to_block(other);
+        match self.resume_target() {
+            Some(resume) => {
+                let is_resume = self.b.ins().icmp_imm_s(IntCC::Equal, action, helpers::ACTION_RESUME);
+                self.b.ins().brif(is_resume, resume, &[], leave, &[]);
+            }
+            None => {
+                self.b.ins().jump(leave, &[]);
+            }
+        }
+        self.b.switch_to_block(leave);
+        self.b.ins().return_(&[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// The block that resumes at `cpu.resume_eip`, if the function has
+    /// resume points. Its body is emitted by [`Self::emit_resume_block`].
+    fn resume_target(&mut self) -> Option<Block> {
+        if self.resume_points.is_empty() {
+            return None;
+        }
+        if self.resume_block.is_none() {
+            let block = self.b.create_block();
+            self.b.set_cold_block(block);
+            self.resume_block = Some(block);
+        }
+        self.resume_block
+    }
+
+    /// Fills the resume block: reload every piece of guest state, then
+    /// switch on `cpu.resume_eip` to the block it names.
+    fn emit_resume_block(&mut self) {
+        let Some(block) = self.resume_block else { return };
+        self.b.switch_to_block(block);
+        self.done = false;
+        if let Some(fpu) = &mut self.fpu {
+            fpu.delta = 0;
+        }
+        self.sync_in(ALL);
+        let eip = self.cpu_load(I32, OFF_RESUME_EIP);
+        let unknown = self.b.create_block();
+        self.b.set_cold_block(unknown);
+        let mut switch = Switch::new();
+        for point in self.resume_points.clone() {
+            let target = self.blocks[self.cfg.block_at[&point]];
+            switch.set_entry(u128::from(point), target);
+        }
+        switch.emit(&mut self.b, eip, unknown);
+        self.b.switch_to_block(unknown);
+        self.sync_out(ALL);
+        self.call_helper(helpers::UNIMPLEMENTED, &[self.cpu, eip]);
+        self.b.ins().return_(&[]);
     }
 
     /// Host block for a branch to `target`; targets outside the function
@@ -1211,8 +1325,11 @@ impl<'a, M: Module> Tr<'a, M> {
             X::Call => self.call(ins),
             X::Ret => {
                 let extra = if ins.op_count() == 1 { ins.immediate(0) as i64 } else { 0 };
-                let sp = self.reg32(ESP);
-                let sp = self.b.ins().iadd_imm_s(sp, 4 + extra);
+                let slot = self.reg32(ESP);
+                let ret = self.gload(I32, slot);
+                self.cpu_store(ret, OFF_RET_ADDR);
+                self.cpu_store(slot, OFF_RET_SLOT);
+                let sp = self.b.ins().iadd_imm_s(slot, 4 + extra);
                 self.set_reg32(ESP, sp);
                 self.sync_out(if self.cfg.returns_flags { ALL } else { 0 });
                 self.exit();
@@ -1911,8 +2028,10 @@ impl<'a, M: Module> Tr<'a, M> {
                     // `call $+5; pop reg` reads EIP; nothing is called.
                     return;
                 }
+                let slot = self.reg32(ESP);
                 self.sync_out(0);
                 self.call_static(target);
+                self.check_return(ret, slot);
             }
             _ => {
                 let slot = self.import_slot(ins);
@@ -1920,6 +2039,7 @@ impl<'a, M: Module> Tr<'a, M> {
                 let target = self.get(lt, I32);
                 let r = self.k(I32, ret.into());
                 self.push(r);
+                let stack_slot = self.reg32(ESP);
                 self.sync_out(0);
                 match slot.and_then(|s| self.resolver.import_symbol(s)) {
                     Some(sym) => self.call_symbol(&sym, target),
@@ -1927,6 +2047,7 @@ impl<'a, M: Module> Tr<'a, M> {
                         self.call_helper(helpers::DISPATCH, &[self.cpu, target]);
                     }
                 }
+                self.check_return(ret, stack_slot);
             }
         }
         let live = self.live_after;

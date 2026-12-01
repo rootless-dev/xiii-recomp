@@ -64,6 +64,11 @@ impl Cfg {
         for block in &input.function.blocks {
             leaders.insert(block.start);
         }
+        for &point in input.resume_points {
+            if index_at.contains_key(&point) {
+                leaders.insert(point);
+            }
+        }
         for insn in &insns {
             let ins = &insn.ins;
             for target in branch_targets(ins, input) {

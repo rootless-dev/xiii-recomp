@@ -61,6 +61,10 @@ unsafe extern "C" fn test_dispatch(cpu: *mut Cpu, target: u32) {
             // Behave like a function that returns immediately.
             // SAFETY: the lifted caller passes a valid Cpu.
             let cpu = unsafe { &mut *cpu };
+            let slot = cpu.regs[ESP];
+            // SAFETY: the stack is inside the test memory.
+            cpu.ret_addr = unsafe { super::helpers::guest_u32(cpu, slot) };
+            cpu.ret_slot = slot;
             cpu.regs[ESP] += 4;
         }
     }
@@ -236,6 +240,7 @@ impl Machine {
                 code: &self.mem,
                 code_base: 0,
                 switch_tables: &self.switch_tables,
+                resume_points: &[],
             };
             let lifted = self.jit.lift(&input, &resolver, &guest_symbol(entry)).unwrap();
             self.reports.push(lifted.report);
