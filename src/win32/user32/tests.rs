@@ -855,4 +855,23 @@ fn game_dialog_templates() {
     }
     let icon = resources::find_resource(&ctx, exe, resources::RT_GROUP_ICON, &resources::ResName::Id(128)).unwrap();
     assert!(icon.is_some());
+    drop(ctx);
+    let mut env = env;
+    let guest = ClosureGuest::new();
+    guest.bind(0x7300_4000, 4, CallConv::Stdcall, |cpu, a| {
+        if a[1] == WM_COMMAND {
+            call_import(cpu, "user32", "EndDialog", &[a[0], loword(a[2])]);
+            return 1;
+        }
+        0
+    });
+    env.process.set_guest_invoker(guest);
+    // The splash dialog: a popup with the logo static control 0x400.
+    let splash = env.call("user32", "CreateDialogParamA", &[exe, 0x77, 0, 0x7300_4000, 0]);
+    assert_ne!(splash, 0);
+    let logo = env.call("user32", "GetDlgItem", &[splash, 0x400]);
+    assert_ne!(logo, 0);
+    assert_eq!(env.call("user32", "GetWindowLongA", &[logo, GWL_STYLE as u32]) & 0x1F, 0x0E, "SS_BITMAP");
+    // The platform chooser, answered with its default button ("PC").
+    assert_eq!(env.call("user32", "DialogBoxParamA", &[exe, 0x67, 0, 0x7300_4000, 0]), 0x4EC);
 }

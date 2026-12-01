@@ -26,8 +26,8 @@
 //! than the real display, the guest screen is scaled uniformly to fit the
 //! display and centred ([`display::ScreenMap`]).
 
-// The renderer-facing part of the API (`surface`) has no caller in this
-// binary yet.
+// `surface` and parts of this API exist for the renderer, which the rest
+// of the binary does not call.
 #![allow(dead_code)]
 
 pub mod display;
