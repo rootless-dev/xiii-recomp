@@ -118,6 +118,24 @@ pub struct Image {
 unsafe impl Send for Image {}
 unsafe impl Sync for Image {}
 
+/// Starts a render target of a format without alpha as opaque black. Draws
+/// into such a target never write alpha and clears set it to one, so the
+/// stored alpha stays one and the texture samples opaque, as Direct3D
+/// reads the missing channel.
+fn fill_opaque_black(texture: &MtlTexture, width: u32, height: u32, levels: u32, faces: u32) {
+    let pixels = vec![0xff00_0000u32; width as usize * height as usize];
+    for face in 0..faces {
+        for level in 0..levels {
+            let (w, h) = ((width >> level).max(1) as usize, (height >> level).max(1) as usize);
+            let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
+            let bytes = std::ptr::NonNull::new(pixels.as_ptr() as *mut std::ffi::c_void).expect("pixel buffer");
+            // SAFETY: `pixels` holds at least `w * h` 4-byte texels and the
+            // texture is in shared storage.
+            unsafe { texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, level as usize, face as usize, bytes, w * 4, w * h * 4) };
+        }
+    }
+}
+
 /// Number of mip levels of a full chain.
 pub fn full_chain(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
@@ -162,10 +180,11 @@ impl Image {
                 },
             };
             let rt = usage & USAGE_RENDERTARGET != 0;
-            Some(
-                gpu.new_texture(mtl_format, width, height, levels, kind == ImageKind::Cube, rt)
-                    .ok_or(D3DERR_OUTOFVIDEOMEMORY)?,
-            )
+            let texture = gpu.new_texture(mtl_format, width, height, levels, kind == ImageKind::Cube, rt).ok_or(D3DERR_OUTOFVIDEOMEMORY)?;
+            if rt && matches!(format, fmt::X8R8G8B8 | fmt::R5G6B5 | fmt::X1R5G5B5) {
+                fill_opaque_black(&texture, width, height, levels, if kind == ImageKind::Cube { 6 } else { 1 });
+            }
+            Some(texture)
         };
         let subs = (0..faces * levels).map(|_| Sub::default()).collect();
         Ok(Arc::new(Image {

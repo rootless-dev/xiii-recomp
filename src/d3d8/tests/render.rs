@@ -859,6 +859,29 @@ fn render_to_texture_and_back_buffer_lock() {
     bb.unlock(0, 0).unwrap();
 }
 
+/// A render target without alpha samples as opaque even when it was never
+/// cleared (the game's comic insets render into an X8R8G8B8 texture that
+/// only gets depth clears, then blend it over the screen by its alpha).
+#[test]
+fn render_targets_without_alpha_sample_opaque() {
+    let h = Harness::new(2, 2, true);
+    let back = h.dev.render_target();
+    let depth = h.dev.depth_stencil();
+    let rt = h.dev.create_image(ImageKind::Texture, 2, 2, 1, USAGE_RENDERTARGET, fmt::X8R8G8B8, POOL_DEFAULT).unwrap();
+    assert_eq!(h.dev.set_render_target(Some(SurfaceRef::whole(rt.clone())), None), D3D_OK);
+    h.plain();
+    h.dev.set_vertex_shader(FVF_RHW_COLOR);
+    h.dev.draw_primitive_up(PT_TRIANGLESTRIP, 2, &quad(0.0, 0.0, 2.0, 2.0, 0x00ff0000), 20);
+    assert_eq!(h.dev.set_render_target(Some(back), depth), D3D_OK);
+    h.clear(0xff0000ff);
+    h.dev.set_render_state(rs::ALPHABLENDENABLE, 1);
+    h.dev.set_render_state(rs::SRCBLEND, blend::SRCALPHA);
+    h.dev.set_render_state(rs::DESTBLEND, blend::INVSRCALPHA);
+    draw_textured(&h, &rt, 2.0, 2.0, (0.0, 0.0, 1.0, 1.0));
+    h.dev.set_render_state(rs::ALPHABLENDENABLE, 0);
+    assert_eq!(h.rgb(), vec![0xff0000; 4]);
+}
+
 /// As in Direct3D 8 (and Wine's tests of it): a viewport must fit in the
 /// current render target, whatever the back buffer size.
 #[test]
