@@ -601,6 +601,12 @@ fn host_notifications_resize_activate_and_close() {
     let order: Vec<(u32, u32)> = msgs.iter().filter(|m| matches!(m.1, WM_ACTIVATE | WM_KILLFOCUS | WM_SETFOCUS)).map(|m| (m.0, m.1)).collect();
     assert_eq!(order, vec![(b, WM_ACTIVATE), (a, WM_ACTIVATE), (b, WM_KILLFOCUS), (a, WM_SETFOCUS)]);
     assert!(msgs.iter().any(|m| m.0 == a && m.1 == WM_SIZE && m.3 == make_long(300, 200)));
+    // A window the guest already deactivated reports its loss of focus
+    // late: the window active now stays active.
+    pump(&mut env, vec![HostEvent::Focus { hwnd: b, active: false }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), a);
+    assert!(!take(&log).iter().any(|m| matches!(m.1, WM_ACTIVATE | WM_KILLFOCUS)));
     // Losing host focus deactivates the application.
     pump(&mut env, vec![HostEvent::Focus { hwnd: a, active: false }]);
     peek(&mut env);

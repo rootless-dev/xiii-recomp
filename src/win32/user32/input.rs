@@ -691,8 +691,17 @@ pub fn apply_host_action(ctx: &mut Ctx, action: HostAction) {
             if active {
                 let top = user(ctx).top_level(hwnd);
                 set_active(ctx, top, true);
-            } else if user(ctx).input.active != 0 {
-                set_active(ctx, 0, true);
+            } else {
+                // Only the active window losing the host's focus deactivates
+                // the application: a window the guest already deactivated
+                // (activating another) reports its loss late.
+                let (active, top) = {
+                    let u = user(ctx);
+                    (u.input.active, u.top_level(hwnd))
+                };
+                if active != 0 && active == top {
+                    set_active(ctx, 0, true);
+                }
             }
         }
         HostAction::Close { hwnd } => {
