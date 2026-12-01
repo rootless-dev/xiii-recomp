@@ -230,8 +230,10 @@ impl CodeMeta {
             .buffer
             .get_srclocs_sorted()
             .iter()
-            .filter(|s| s.loc.is_rel())
-            .map(|s| (s.start, s.loc.as_rel().expand(base).bits()))
+            .map(|s| {
+                let loc = if s.loc.is_rel() { s.loc.as_rel().expand(base) } else { s.loc.as_abs() };
+                (s.start, loc.bits())
+            })
             .filter(|&(_, eip)| eip != u32::MAX)
             .collect();
         srclocs.dedup_by_key(|s| s.1);
