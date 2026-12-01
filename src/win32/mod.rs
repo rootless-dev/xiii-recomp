@@ -22,9 +22,18 @@ pub mod text;
 pub mod thread;
 pub mod trap;
 
+pub mod dinput8;
+pub mod gdi32;
+pub mod guest_call;
+pub mod ui;
+pub mod ui_com;
+pub mod user32;
+
 mod advapi32;
 mod kernel32;
+mod mmtimer;
 mod ole32;
+mod shell;
 mod shlwapi;
 mod winmm;
 
@@ -66,6 +75,13 @@ fn register_all(table: &mut HostTable) {
     ole32::register(table);
     com::register(table);
     crate::d3d8::register(table);
+    user32::register(table);
+    gdi32::register(table);
+    dinput8::register(table);
+    shell::register(table);
+    mmtimer::register(table);
+    #[cfg(test)]
+    ui_com::tests::register(table);
 }
 
 /// How the guest process is set up.
@@ -176,6 +192,12 @@ pub struct Process {
     pub com: com::ComTable,
     thread_starter: Mutex<Option<ThreadStarter>>,
     self_ref: Weak<Process>,
+    /// Runs guest function pointers called from the host (see `guest_call`).
+    guest_invoker: RwLock<Option<Arc<dyn guest_call::GuestInvoker>>>,
+    /// Windows, messages, GDI and input.
+    pub ui: ui::UiState,
+    /// Host COM objects of the input and UI interfaces (DirectInput).
+    pub ui_com: ui_com::ComRegistry,
 }
 
 impl Process {
@@ -231,6 +253,9 @@ impl Process {
             com: com::ComTable::default(),
             thread_starter: Mutex::new(None),
             self_ref: weak.clone(),
+            guest_invoker: RwLock::new(None),
+            ui: ui::UiState::default(),
+            ui_com: ui_com::ComRegistry::default(),
         }))
     }
 
@@ -376,6 +401,9 @@ impl Process {
             state.exit_code = code;
         }
         self.sync_cv.notify_all();
+        drop(threads);
+        drop(_guard);
+        user32::window::thread_exited(self, id);
     }
 
     pub fn host_fn_at(&self, addr: u32) -> Option<GuestFn> {
