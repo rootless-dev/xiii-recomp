@@ -219,10 +219,11 @@ pub(super) fn finish(engine: &Engine, graph: &Graph, passes: usize) -> Analysis 
     let mut noreturn_imports: Vec<usize> = engine.noreturn_imports.iter().copied().collect();
     noreturn_imports.sort_unstable();
     let code_pointers = engine.address_taken.iter().copied().filter(|t| entry_kinds.contains_key(t)).collect();
-    let mut jump_tables = engine.tables.clone();
+    let mut jump_tables: Vec<_> = engine.tables.iter().filter(|t| graph.code.contains(&t.site)).cloned().collect();
     jump_tables.sort_by_key(|t| t.site);
     let mut diagnostics = engine.diag.clone();
     diagnostics.passes = passes;
+    diagnostics.call_next = graph.code.iter().filter(|at| engine.insns[at].flow == Flow::CallNext).count();
     diagnostics.dangling = graph.dangling(engine);
     for sites in [
         &mut diagnostics.unbounded_tables,
@@ -276,10 +277,11 @@ fn coverage(engine: &Engine, graph: &Graph) -> (Vec<Coverage>, Vec<Range>, Vec<R
         }
     }
     for &at in graph.code.iter().chain(&graph.dead) {
-        if let Some((rva, size)) = cfg::absolute_data_refs(engine, &engine.insns[&at]) {
-            if engine.map.contains(rva) && size > 0 {
-                mark(&mut class, rva, rva.saturating_add(size), DATA);
-            }
+        if let Some((rva, size)) = cfg::absolute_data_refs(engine, &engine.insns[&at])
+            && engine.map.contains(rva)
+            && size > 0
+        {
+            mark(&mut class, rva, rva.saturating_add(size), DATA);
         }
     }
     // Unclaimed bytes that something points to, or that hold relocated

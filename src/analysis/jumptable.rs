@@ -49,10 +49,10 @@ pub(super) fn recover(engine: &mut Engine, site: u32) -> Result<Option<JumpTable
 
     // Hand-written code (the CRT's memcpy) dispatches through the same table
     // from several sites.
-    if let Some(known) = engine.tables.iter().find(|t| t.table == table && t.index_table.is_none()) {
-        if dispatch.index_table.is_none() {
-            return Ok(Some(JumpTable { site, ..known.clone() }));
-        }
+    if dispatch.index_table.is_none()
+        && let Some(known) = engine.tables.iter().find(|t| t.table == table && t.index_table.is_none())
+    {
+        return Ok(Some(JumpTable { site, ..known.clone() }));
     }
 
     let has_relocs = !engine.relocs.is_empty();

@@ -291,11 +291,7 @@ impl<'a> Engine<'a> {
 
         let next = at + len;
         match flow {
-            Flow::Next | Flow::IndirectCall => work.push(next),
-            Flow::CallNext => {
-                self.diag.call_next += 1;
-                work.push(next);
-            }
+            Flow::Next | Flow::IndirectCall | Flow::CallNext => work.push(next),
             Flow::Branch(target) => {
                 work.push(next);
                 work.push(target);
@@ -593,10 +589,10 @@ pub(super) fn header_data(image: &Image) -> Vec<(u32, u32)> {
         out.push((rva, rva.saturating_add(size)));
         if index == DEBUG {
             for entry in (rva..rva.saturating_add(size)).step_by(28) {
-                if let (Some(len), Some(data)) = (read(entry + 16), read(entry + 20)) {
-                    if data != 0 {
-                        out.push((data, data.saturating_add(len)));
-                    }
+                if let (Some(len), Some(data)) = (read(entry + 16), read(entry + 20))
+                    && data != 0
+                {
+                    out.push((data, data.saturating_add(len)));
                 }
             }
         }
@@ -632,10 +628,11 @@ fn import_names(image: &Image, directory: u32, out: &mut Vec<(u32, u32)>) {
                 if thunk == 0 {
                     break;
                 }
-                if thunk & 0x8000_0000 == 0 && table == lookup {
-                    if let Some(end) = cstr_end(thunk + 2) {
-                        out.push((thunk, end + (end - thunk) % 2));
-                    }
+                if thunk & 0x8000_0000 == 0
+                    && table == lookup
+                    && let Some(end) = cstr_end(thunk + 2)
+                {
+                    out.push((thunk, end + (end - thunk) % 2));
                 }
             }
             out.push((table, slot));

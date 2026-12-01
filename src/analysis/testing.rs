@@ -31,11 +31,6 @@ impl ImageBuilder {
         }
     }
 
-    pub fn entry(mut self, rva: u32) -> Self {
-        self.entry = rva;
-        self
-    }
-
     pub fn export(mut self, rva: u32) -> Self {
         let ordinal = self.exports.len() as u32 + 1;
         self.exports.push(Export { name: None, ordinal, rva, forwarder: None });

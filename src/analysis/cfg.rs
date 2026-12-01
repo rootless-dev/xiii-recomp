@@ -234,10 +234,10 @@ fn track_function(
         for (&at, insn) in engine.insns.range(block.start..block.end) {
             if matches!(insn.flow, Flow::IndirectCall | Flow::IndirectJump) && insn.ins.op0_kind() == OpKind::Register {
                 let reg = insn.ins.op0_register();
-                if reg.is_gpr32() {
-                    if let Some(import) = state[reg.number()] {
-                        found.insert(at, import);
-                    }
+                if reg.is_gpr32()
+                    && let Some(import) = state[reg.number()]
+                {
+                    found.insert(at, import);
                 }
             }
             transfer(engine, insn, factory, &mut state);
