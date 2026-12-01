@@ -366,6 +366,25 @@ fn guest_thread(runtime: Arc<Runtime>, mut cpu: Box<Cpu>, entry: u32) {
     runtime.process.thread_exited(id, code);
 }
 
+/// `DllMain(DLL_THREAD_ATTACH/DETACH)` for every initialized DLL that did
+/// not opt out.
+fn notify_threads(runtime: &Runtime, cpu: &mut Cpu, reason: u32) {
+    let modules = runtime.initialized.lock().unwrap().clone();
+    let skip = runtime.process.no_thread_calls.lock().unwrap().clone();
+    for base in modules {
+        if skip.contains(&base) {
+            continue;
+        }
+        let entry = runtime.process.loader.read().unwrap().module_by_base(base).map_or(0, |m| m.entry);
+        if entry != 0 {
+            // SAFETY: the CPU runs guest code on this thread.
+            if unsafe { call_guest(cpu, entry, &[base, reason, 0]) }.is_err() {
+                let _ = exit_code(cpu, Err(Unwinding));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,24 +407,5 @@ mod tests {
         assert_eq!(order.last(), Some(&base("WinDrv.dll")));
         assert!(pos("binkw32.dll").unwrap() < pos("WinDrv.dll").unwrap());
         assert!(pos("Core.dll").unwrap() < pos("Engine.dll").unwrap());
-    }
-}
-
-/// `DllMain(DLL_THREAD_ATTACH/DETACH)` for every initialized DLL that did
-/// not opt out.
-fn notify_threads(runtime: &Runtime, cpu: &mut Cpu, reason: u32) {
-    let modules = runtime.initialized.lock().unwrap().clone();
-    let skip = runtime.process.no_thread_calls.lock().unwrap().clone();
-    for base in modules {
-        if skip.contains(&base) {
-            continue;
-        }
-        let entry = runtime.process.loader.read().unwrap().module_by_base(base).map_or(0, |m| m.entry);
-        if entry != 0 {
-            // SAFETY: the CPU runs guest code on this thread.
-            if unsafe { call_guest(cpu, entry, &[base, reason, 0]) }.is_err() {
-                let _ = exit_code(cpu, Err(Unwinding));
-            }
-        }
     }
 }
