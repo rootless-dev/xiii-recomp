@@ -42,6 +42,11 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         if rt.trace.calls {
             rt.trace.guest_call(cpu_ref, target);
         }
+        if let Some(log) = &rt.log
+            && log.is_serialize(cpu_ref, &rt.process.mem, target)
+        {
+            echo_log_line(cpu_ref, rt);
+        }
         // SAFETY: lifted functions follow the guest ABI.
         unsafe { f(cpu) };
         return;
@@ -60,6 +65,17 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         return;
     }
     unknown_target(cpu_ref, rt, target)
+}
+
+/// Prints the text the engine is logging: `Serialize(const char* text,
+/// EName event)` is about to run with `this` in ECX.
+fn echo_log_line(cpu: &Cpu, rt: &Runtime) {
+    let mem = &rt.process.mem;
+    let esp = cpu.regs[ESP];
+    let Ok(text) = mem.read_u32(esp + 4).and_then(|p| mem.read_cstr_max(p, 4096)) else { return };
+    let text = crate::win32::text::ansi_to_string(&text);
+    let mut out = std::io::stdout().lock();
+    let _ = std::io::Write::write_fmt(&mut out, format_args!("[log] {}\n", text.trim_end()));
 }
 
 /// Returns the configured value from a `--fake-import`, saying so the

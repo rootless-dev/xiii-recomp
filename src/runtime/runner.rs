@@ -168,6 +168,7 @@ pub fn build(process: &Arc<Process>, options: &RunOptions) -> Result<(Runtime, S
         trace: options.trace,
         initialized: Mutex::new(Vec::new()),
         fakes,
+        log: super::LogHook::new(process),
     };
     Ok((runtime, stats))
 }

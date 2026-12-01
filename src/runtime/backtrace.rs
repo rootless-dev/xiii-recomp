@@ -25,7 +25,10 @@ pub fn engine_error(process: &Process) -> Option<String> {
     let export = core.image.as_ref()?.exports.iter().find(|e| e.name.as_deref() == Some("?GErrorHist@@3PADA"))?;
     let text = process.mem.read_cstr_max(core.base + export.rva, 4096).ok()?;
     let text = String::from_utf8_lossy(&text).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    // The launcher primes it with this text before running the engine, so
+    // that a crash only has to append the guarded call history.
+    let primed = text.strip_prefix("General protection fault!").is_some_and(|rest| rest.trim() == "History:");
+    (!text.is_empty() && !primed).then_some(text)
 }
 
 /// Whether the bytes before `ret` end with a `call` instruction.

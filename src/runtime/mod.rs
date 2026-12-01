@@ -61,6 +61,45 @@ pub struct Runtime {
     pub initialized: std::sync::Mutex<Vec<u32>>,
     /// `--fake-import` overrides, by import stub address.
     pub fakes: std::collections::HashMap<u32, FakeImport>,
+    pub log: Option<LogHook>,
+}
+
+/// Mirrors the engine's log on stdout as it is written: UE2 buffers its log
+/// file, so a run that stops early would otherwise show nothing. Every
+/// line goes through the virtual `Serialize(text, event)` of the device in
+/// Core's `GLog`, which is called through dispatch.
+pub struct LogHook {
+    /// Guest address of the `GLog` pointer.
+    pub slot: u32,
+    /// Device `GLog` pointed to when `serialize` was read, and the first
+    /// entry of its vtable.
+    pub device: std::sync::atomic::AtomicU32,
+    pub serialize: std::sync::atomic::AtomicU32,
+}
+
+impl LogHook {
+    /// Finds `GLog` among Core.dll's exports.
+    pub fn new(process: &Process) -> Option<LogHook> {
+        let loader = process.loader.read().unwrap();
+        let core = loader.module_by_name("Core.dll")?;
+        let export =
+            core.image.as_ref()?.exports.iter().find(|e| e.name.as_deref() == Some("?GLog@@3PAVFOutputDevice@@A"))?;
+        Some(LogHook { slot: core.base + export.rva, device: Default::default(), serialize: Default::default() })
+    }
+
+    /// Whether a call to `target` is the log device's `Serialize`.
+    #[inline]
+    pub fn is_serialize(&self, cpu: &Cpu, mem: &crate::mem::GuestMemory, target: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: the slot lies in Core.dll's mapped data section.
+        let device = unsafe { crate::lift::helpers::guest_u32(cpu, self.slot) };
+        if device != self.device.load(Relaxed) {
+            let vtable = mem.read_u32(device).unwrap_or(0);
+            self.serialize.store(mem.read_u32(vtable).unwrap_or(0), Relaxed);
+            self.device.store(device, Relaxed);
+        }
+        device != 0 && target == self.serialize.load(Relaxed)
+    }
 }
 
 /// A debugging override for an import the runtime does not implement: it
