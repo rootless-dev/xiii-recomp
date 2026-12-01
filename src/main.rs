@@ -2,6 +2,7 @@ mod analysis;
 mod cpu;
 mod disc;
 mod extract;
+mod host;
 mod import_names;
 mod inventory;
 mod ishield;
