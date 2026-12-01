@@ -4,6 +4,9 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::cpu::{Cpu, EAX, ESP, GuestFn};
 use crate::mem::GuestMemory;
@@ -21,8 +24,47 @@ pub struct Trace {
     pub calls: bool,
 }
 
+/// Whether trace lines are written; `hold_for` delays the start.
+static LIVE: AtomicBool = AtomicBool::new(true);
+
+/// Holds back all trace output for `delay`, so that a trace can begin
+/// at the point of interest instead of slowing down everything before it.
+pub fn hold_for(delay: Duration) -> std::io::Result<()> {
+    LIVE.store(false, Ordering::Relaxed);
+    std::thread::Builder::new().name("trace-after".into()).spawn(move || {
+        std::thread::sleep(delay);
+        LIVE.store(true, Ordering::Relaxed);
+        line(0, format_args!("tracing starts"));
+    })?;
+    Ok(())
+}
+
+fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Lower-case name fragments: when set, only host imports whose
+/// `DLL!Symbol` contains one of them are traced.
+static FILTER: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Restricts import tracing to imports whose `DLL!Symbol` contains one of
+/// `fragments` (case-insensitive). Only the first call has an effect.
+pub fn set_filter(fragments: &[String]) {
+    let _ = FILTER.set(fragments.iter().map(|f| f.to_ascii_lowercase()).collect());
+}
+
+fn selected(name: &str) -> bool {
+    FILTER.get().is_none_or(|fragments| {
+        let name = name.to_ascii_lowercase();
+        fragments.iter().any(|f| name.contains(f.as_str()))
+    })
+}
+
 /// Writes one trace line for guest thread `tid`.
 pub fn line(tid: u32, args: std::fmt::Arguments) {
+    if !live() {
+        return;
+    }
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "[trace {tid:04x}] {args}");
 }
@@ -39,6 +81,9 @@ fn process<'a>(cpu: &Cpu) -> &'a Process {
 
 impl Trace {
     pub fn guest_call(&self, cpu: &Cpu, target: u32) {
+        if !live() {
+            return;
+        }
         let process = process(cpu);
         let ret = process.mem.read_u32(cpu.regs[ESP]).unwrap_or(0);
         line(
@@ -53,6 +98,11 @@ impl Trace {
 
     /// Runs the host import `f` bound to stub `target`, tracing it.
     pub fn host_call(&self, cpu: &mut Cpu, target: u32, f: GuestFn) {
+        if !live() {
+            // SAFETY: host imports follow the guest ABI.
+            unsafe { f(cpu) };
+            return;
+        }
         let process = process(cpu);
         let (name, slots, wide) = {
             let loader = process.loader.read().unwrap();
@@ -68,6 +118,12 @@ impl Trace {
         };
         let esp = cpu.regs[ESP];
         let ret = process.mem.read_u32(esp).unwrap_or(0);
+        let caller = backtrace::describe(process, ret);
+        if !selected(&name) && !selected(&caller) {
+            // SAFETY: host imports follow the guest ABI.
+            unsafe { f(cpu) };
+            return;
+        }
         let mut text = String::new();
         for i in 0..slots.min(12) as u32 {
             let arg = process.mem.read_u32(esp.wrapping_add(4 + 4 * i)).unwrap_or(0);
@@ -80,7 +136,7 @@ impl Trace {
             }
         }
         let id = tid(cpu);
-        line(id, format_args!("{name}({text}) from {}", backtrace::describe(process, ret)));
+        line(id, format_args!("{name}({text}) from {caller}"));
         // SAFETY: host imports follow the guest ABI.
         unsafe { f(cpu) };
         if super::is_unwinding(cpu) {

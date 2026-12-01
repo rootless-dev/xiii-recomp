@@ -4,6 +4,7 @@ mod audio;
 mod audio_test;
 mod cpu;
 mod d3d8;
+mod disasm;
 mod disc;
 mod extract;
 mod host;
@@ -40,12 +41,20 @@ const USAGE: &str = "usage:
   xiii-recomp imports <game-dir>             list the system imports the game needs
   xiii-recomp load <game-dir>                map the game modules and show the load map
   xiii-recomp lift <file>                    lift every function of a DLL and report coverage
+  xiii-recomp disasm <file> <hex address> [count]
+                                             disassemble a module from an address or RVA
   xiii-recomp window-test [seconds]          open a test window and print the input it receives
   xiii-recomp audio-test                     play a short, quiet tone sweep and pan test through
                                              waveOut and DirectSound (XIII_AUDIO=null: no device)
   xiii-recomp run <game-dir> [options] [-- <game arguments>]
                                              recompile the game and run it
       --trace          log host import calls with arguments and results (stderr)
+      --trace-after <s>
+                       like --trace, but write nothing for the first <s> seconds
+      --trace-only <a,b,...>
+                       like --trace, but only for imports whose DLL!Symbol
+                       or caller (Module.dll+0x...) contains one of these
+                       (case-insensitive)
       --trace-calls    also log every guest function entry
       --data <dir>     where the game's file writes go (default:
                        ~/Library/Application Support/xiii-recomp)
@@ -115,6 +124,11 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["load", game] => load_map(Path::new(game)),
         ["lift", file] => lift_survey(Path::new(file)),
+        ["disasm", file, start] | ["disasm", file, start, _] => {
+            let start = u32::from_str_radix(start.trim_start_matches("0x"), 16)?;
+            let count = args.get(3).map_or(Ok(40), |n| n.parse())?;
+            disasm::print(Path::new(file), start, count)
+        }
         ["window-test"] => window_test::run(5),
         ["window-test", seconds] => window_test::run(seconds.parse()?),
         ["audio-test"] => audio_test::run(),
@@ -146,6 +160,16 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--sound" => session.no_sound = false,
             "--exit-after" => session.exit_after = Some(seconds(iter.next())?),
             "--trace" => options.trace.imports = true,
+            "--trace-after" => {
+                options.trace.imports = true;
+                session.trace_after = Some(seconds(iter.next())?);
+            }
+            "--trace-only" => {
+                options.trace.imports = true;
+                let list = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+                let fragments: Vec<String> = list.split(',').map(str::to_string).collect();
+                runtime::trace::set_filter(&fragments);
+            }
             "--trace-calls" => {
                 options.trace.imports = true;
                 options.trace.calls = true;

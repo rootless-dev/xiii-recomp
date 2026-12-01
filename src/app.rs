@@ -37,6 +37,8 @@ pub struct Options {
     pub screenshot: Option<Screenshot>,
     /// Ends the process this long after the start of the game.
     pub exit_after: Option<Duration>,
+    /// Holds back `--trace` output for this long after the start.
+    pub trace_after: Option<Duration>,
     /// Give the game the engine's own `-nosound` switch, so that it does
     /// not start its audio subsystem.
     pub no_sound: bool,
@@ -49,6 +51,9 @@ const NO_SOUND: &str = "-nosound";
 pub fn run(game: &Path, mut options: Options) -> Result<()> {
     if options.no_sound && !options.run.args.iter().any(|a| a.eq_ignore_ascii_case(NO_SOUND)) {
         options.run.args.push(NO_SOUND.to_string());
+    }
+    if let Some(delay) = options.trace_after {
+        crate::runtime::trace::hold_for(delay).context("starting the trace timer")?;
     }
     let runtime = runner::prepare(game, &options.run)?;
     connect_renderer();
