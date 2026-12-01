@@ -323,16 +323,23 @@ fn game_modules() {
     if dir.join("system").is_dir() {
         dir.push("system");
     }
-    for name in ["XIII.exe", "Core.dll", "Xiii.dll", "XIDPawn.dll"] {
+    let modules = [
+        "XIII.exe", "Core.dll", "Engine.dll", "D3DDrv.dll", "WinDrv.dll", "Window.dll", "GUI.dll", "HXAudio.dll",
+        "IpDrv.dll", "Xiii.dll", "XIDPawn.dll", "XIDCine.dll", "XIIIMP.dll", "UWeb.dll", "binkw32.dll",
+        "msvcr70.dll", "msvci70.dll", "MSVCRT.dll",
+    ];
+    for name in modules {
         let image = crate::pe::Image::parse(name, &std::fs::read(dir.join(name)).unwrap()).unwrap();
         let analysis = analyze(&image).unwrap();
         for cov in &analysis.coverage {
             let explained = f64::from(cov.explained()) / f64::from(cov.non_padding());
             assert!(explained > 0.99, "{name} {}: {explained}", cov.section);
         }
-        assert!(analysis.diagnostics.issues.is_empty(), "{name}: {:?}", analysis.diagnostics.issues);
+        let diagnostics = &analysis.diagnostics;
+        assert!(diagnostics.issues.is_empty(), "{name}: {:?}", diagnostics.issues);
+        assert!(diagnostics.dangling.is_empty(), "{name}: {:?}", diagnostics.dangling);
         for function in &analysis.functions {
-            assert!(function.blocks.windows(2).all(|w| w[0].end <= w[1].start || w[0].start < w[1].start));
+            assert!(function.blocks.windows(2).all(|w| w[0].end <= w[1].start), "{name} {:#x}", function.entry);
             assert!(function.blocks.iter().any(|b| b.start == function.entry), "{name} {:#x}", function.entry);
         }
     }

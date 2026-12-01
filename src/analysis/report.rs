@@ -216,6 +216,8 @@ pub(super) fn finish(engine: &Engine, graph: &Graph, passes: usize) -> Analysis 
         .collect();
     let mut noreturn: Vec<u32> = engine.noreturn.iter().copied().filter(|e| entry_kinds.contains_key(e)).collect();
     noreturn.sort_unstable();
+    let mut noreturn_imports: Vec<usize> = engine.noreturn_imports.iter().copied().collect();
+    noreturn_imports.sort_unstable();
     let code_pointers = engine.address_taken.iter().copied().filter(|t| entry_kinds.contains_key(t)).collect();
     let mut jump_tables = engine.tables.clone();
     jump_tables.sort_by_key(|t| t.site);
@@ -237,6 +239,7 @@ pub(super) fn finish(engine: &Engine, graph: &Graph, passes: usize) -> Analysis 
         functions: graph.functions.clone(),
         entry_kinds,
         noreturn,
+        noreturn_imports,
         jump_tables,
         calls,
         import_jumps,

@@ -213,6 +213,9 @@ pub struct Analysis {
     pub entry_kinds: BTreeMap<u32, EntryKind>,
     /// Entries of functions that never return to their caller.
     pub noreturn: Vec<u32>,
+    /// Indices into `Image::imports` of imports that never return; calls to
+    /// them have no successor either.
+    pub noreturn_imports: Vec<usize>,
     pub jump_tables: Vec<JumpTable>,
     /// Every call instruction in function code, sorted by site.
     pub calls: Vec<CallSite>,
