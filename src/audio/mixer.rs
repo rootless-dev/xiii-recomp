@@ -31,8 +31,10 @@ use std::time::Instant;
 use super::format::PcmFormat;
 use super::resample::{self, Kernel, Resampler};
 
-/// Most voices that can exist at once.
-pub const MAX_VOICES: usize = 256;
+/// Most voices that can exist at once. HXAudio keeps a stopped buffer per
+/// sample it has played for reuse, so a level can hold many idle voices;
+/// idle slots cost the audio thread one atomic load each.
+pub const MAX_VOICES: usize = 2048;
 /// Largest number of device frames mixed in one piece.
 pub const MAX_PIECE: usize = 1024;
 /// Length of fades on start, stop and gain changes.

@@ -8,6 +8,7 @@ use super::*;
 use crate::audio::{SampleKind, Voice};
 use crate::cpu::Cpu;
 use crate::mem::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+use crate::win32::heap::HEAP_ZERO_MEMORY;
 use crate::win32::com::{E_NOINTERFACE, IID_IUNKNOWN, S_OK};
 use crate::win32::guest_call;
 use crate::win32::sound::{ServiceClient, WAVEFORMATEX_SIZE, read_wave_format, write_wave_format};
@@ -84,15 +85,38 @@ pub enum BufferCom {
 /// Host state of an `IDirectSoundNotify` object.
 pub struct NotifyCom(pub Arc<Secondary>);
 
+/// Buffers smaller than this come from the process heap; larger ones get
+/// pages of their own.
+const HEAP_LIMIT: u32 = 0x1_0000;
+
 /// Guest memory holding a buffer's samples, shared by duplicates.
 struct GuestBlock {
     process: Weak<Process>,
     addr: u32,
+    from_heap: bool,
+}
+
+impl GuestBlock {
+    /// Zeroed guest memory for `bytes` bytes.
+    fn alloc(process: &Process, bytes: u32) -> Option<GuestBlock> {
+        let (addr, from_heap) = if bytes < HEAP_LIMIT {
+            let mut heaps = process.heaps.lock().unwrap();
+            (heaps.get_mut(process.process_heap)?.alloc(&process.mem, bytes, HEAP_ZERO_MEMORY)?, true)
+        } else {
+            (process.mem.alloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).ok()?, false)
+        };
+        Some(GuestBlock { process: Arc::downgrade(&process.arc()), addr, from_heap })
+    }
 }
 
 impl Drop for GuestBlock {
     fn drop(&mut self) {
-        if let Some(process) = self.process.upgrade() {
+        let Some(process) = self.process.upgrade() else { return };
+        if self.from_heap {
+            if let Some(heap) = process.heaps.lock().unwrap().get_mut(process.process_heap) {
+                heap.free(&process.mem, self.addr);
+            }
+        } else {
             let _ = process.mem.free(self.addr, 0, MEM_RELEASE);
         }
     }
@@ -279,11 +303,11 @@ pub(super) fn create(ctx: &mut Ctx, device: &Arc<Device>, desc: u32, out: u32) -
     }
     let block = format.block_align();
     let bytes = (bytes - bytes % block).max(block);
-    let Ok(addr) = ctx.mem().alloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) else { return Ok(DSERR_OUTOFMEMORY) };
+    let Some(memory) = GuestBlock::alloc(ctx.process, bytes) else { return Ok(DSERR_OUTOFMEMORY) };
     if format.kind == SampleKind::U8 {
-        ctx.mem().fill(addr, bytes, 0x80)?;
+        ctx.mem().fill(memory.addr, bytes, 0x80)?;
     }
-    let memory = Arc::new(GuestBlock { process: Arc::downgrade(&ctx.process.arc()), addr });
+    let memory = Arc::new(memory);
     let spatial = (flags & DSBCAPS_CTRL3D != 0).then(spatial::Source::default);
     let params = Params { volume: 0, pan: 0, frequency: 0, spatial };
     let Some(secondary) = Secondary::new(device, memory, format, flags, bytes, params) else { return Ok(DSERR_ALLOCATED) };

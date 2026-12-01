@@ -333,6 +333,15 @@ fn spatial_buffers_duplicates_and_refusals() {
     assert_eq!(create_buffer(&mut env, ds, 0, 4_096, bad), Err(DSERR_BADFORMAT));
     assert_eq!(call_method(&mut env, ds, DS_INITIALIZE, &[0]), DSERR_ALREADYINITIALIZED);
 
+    // Large buffers get pages of their own; 8-bit ones start silent.
+    let pcm8 = wave_format(&mut env, 22_050, 1, 8);
+    let big = create_buffer(&mut env, ds, 0, 0x3_0000, pcm8).unwrap();
+    let ((ptr, len), _) = lock(&mut env, big, 0, 0, DSBLOCK_ENTIREBUFFER);
+    assert_eq!(len, 0x3_0000);
+    assert_eq!(env.mem().read_bytes(ptr + len - 4, 4).unwrap(), vec![0x80; 4]);
+    assert_eq!(call_method(&mut env, big, RELEASE, &[]), 0);
+    assert!(!env.mem().is_readable(ptr, 4), "released with the buffer");
+
     let primary = create_buffer(&mut env, ds, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRL3D, 0, 0).unwrap();
     let listener = query(&mut env, primary, &IID_IDIRECTSOUND3DLISTENER).unwrap();
     let frames = 22_050;
