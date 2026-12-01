@@ -66,11 +66,16 @@ pub fn trap_message(cpu: &Cpu, index: usize) -> String {
     let process = (!cpu.process.is_null()).then(|| unsafe { &*cpu.process.cast::<super::Process>() });
     let ret = process.and_then(|p| p.mem.read_u32(esp).ok());
     match (ret, process) {
-        (Some(ret), Some(process)) => format!(
-            "unimplemented import {name} called from {} (esp {esp:#010x})\n{}",
-            crate::runtime::backtrace::describe(process, ret),
-            crate::runtime::backtrace::guest_backtrace(process, esp, 16)
-        ),
+        (Some(ret), Some(process)) => {
+            let engine = crate::runtime::backtrace::engine_error(process)
+                .map(|e| format!("\nengine error history: {e}"))
+                .unwrap_or_default();
+            format!(
+                "unimplemented import {name} called from {} (esp {esp:#010x})\n{}{engine}",
+                crate::runtime::backtrace::describe(process, ret),
+                crate::runtime::backtrace::guest_backtrace(process, esp, 16)
+            )
+        }
         _ => format!("unimplemented import {name} called with unreadable esp {esp:#010x}"),
     }
 }

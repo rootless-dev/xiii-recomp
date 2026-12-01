@@ -17,6 +17,17 @@ pub fn describe(process: &Process, addr: u32) -> String {
     }
 }
 
+/// The engine's error history (`GErrorHist` exported by Core.dll): the
+/// message and guarded call history of the last `appErrorf`, if any.
+pub fn engine_error(process: &Process) -> Option<String> {
+    let loader = process.loader.try_read().ok()?;
+    let core = loader.module_by_name("Core.dll")?;
+    let export = core.image.as_ref()?.exports.iter().find(|e| e.name.as_deref() == Some("?GErrorHist@@3PADA"))?;
+    let text = process.mem.read_cstr_max(core.base + export.rva, 4096).ok()?;
+    let text = String::from_utf8_lossy(&text).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Whether the bytes before `ret` end with a `call` instruction.
 fn follows_call(process: &Process, ret: u32) -> bool {
     let Ok(bytes) = process.mem.read_bytes(ret.wrapping_sub(7), 7) else { return false };

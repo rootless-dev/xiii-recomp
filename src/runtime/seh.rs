@@ -300,7 +300,20 @@ fn raise(
     must(mem.write_u32(scratch.pointers + 4, scratch.context));
     let trace = trace_enabled(cpu);
     if trace {
-        super::trace::line(thread_id(cpu), format_args!("raise {code:#010x} at {}", backtrace::describe(process, eip)));
+        let detail = if code == CXX_EXCEPTION {
+            let params: Vec<String> = params.iter().map(|p| format!("{p:#x}")).collect();
+            cxx_exception_detail(mem, &params)
+        } else {
+            String::new()
+        };
+        super::trace::line(
+            thread_id(cpu),
+            format_args!(
+                "raise {code:#010x} at {}{detail}\n{}",
+                backtrace::describe(process, eip),
+                backtrace::guest_backtrace(process, esp, 8)
+            ),
+        );
     }
     if !dispatch(cpu, scratch)? {
         unhandled(cpu, scratch)?;
@@ -347,8 +360,9 @@ fn unhandled_fatal(cpu: &Cpu, scratch: Scratch, why: &str) -> ! {
         (0..n).map(|i| format!("{:#x}", mem.read_u32(scratch.record + 20 + 4 * i).unwrap_or(0))).collect();
     let (regs, _, _) = read_context(mem, scratch.context);
     let detail = if code == CXX_EXCEPTION { cxx_exception_detail(mem, &params) } else { String::new() };
+    let engine = backtrace::engine_error(process).map(|e| format!("\nengine error history: {e}")).unwrap_or_default();
     fatal(format_args!(
-        "{why}: code {code:#010x} at {} [{}]{detail}\n{}",
+        "{why}: code {code:#010x} at {} [{}]{detail}\n{}{engine}",
         backtrace::describe(process, address),
         params.join(", "),
         backtrace::guest_backtrace(process, regs[ESP], 24)
