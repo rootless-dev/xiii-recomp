@@ -21,6 +21,9 @@ pub mod text;
 pub mod thread;
 pub mod trap;
 
+pub mod com;
+pub mod guest_call;
+
 mod advapi32;
 mod kernel32;
 mod ole32;
@@ -63,6 +66,8 @@ fn register_all(table: &mut HostTable) {
     winmm::register(table);
     shlwapi::register(table);
     ole32::register(table);
+    #[cfg(test)]
+    com::tests::register(table);
 }
 
 /// How the guest process is set up.
@@ -171,6 +176,10 @@ pub struct Process {
     pub error_mode: AtomicU32,
     thread_starter: Mutex<Option<ThreadStarter>>,
     self_ref: Weak<Process>,
+    /// Runs guest function pointers called from the host (see `guest_call`).
+    guest_invoker: RwLock<Option<Arc<dyn guest_call::GuestInvoker>>>,
+    /// Host-implemented COM objects.
+    pub com: com::ComRegistry,
 }
 
 impl Process {
@@ -225,6 +234,8 @@ impl Process {
             error_mode: AtomicU32::new(0),
             thread_starter: Mutex::new(None),
             self_ref: weak.clone(),
+            guest_invoker: RwLock::new(None),
+            com: com::ComRegistry::default(),
         }))
     }
 
