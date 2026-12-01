@@ -1,0 +1,6 @@
+/target
+# Extracted game data: copyrighted, never committed.
+/game
+# Agent worktrees and local tooling state.
+/.claude
+.DS_Store
