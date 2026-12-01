@@ -64,7 +64,11 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         }
         return;
     }
-    unknown_target(cpu_ref, rt, target)
+    match super::dynamic::lift_at(rt, target) {
+        // SAFETY: lifted functions follow the guest ABI.
+        Ok(f) => unsafe { f(cpu) },
+        Err(error) => unknown_target(cpu_ref, rt, target, &error),
+    }
 }
 
 /// Prints the text the engine is logging: `Serialize(const char* text,
@@ -100,13 +104,13 @@ fn fake_import(cpu: &mut Cpu, rt: &Runtime, fake: &super::FakeImport) {
     crate::win32::abi::return_to_guest(cpu, &rt.process.mem, fake.arg_bytes);
 }
 
-fn unknown_target(cpu: &Cpu, rt: &Runtime, target: u32) -> ! {
+fn unknown_target(cpu: &Cpu, rt: &Runtime, target: u32, error: &anyhow::Error) -> ! {
     let esp = cpu.regs[ESP];
     let ret = rt.process.mem.read_u32(esp).unwrap_or(0);
     let what = match rt.process.loader.read().unwrap().module_containing(target) {
-        Some(m) if !m.host => "no lifted function starts there",
-        Some(_) => "inside a system DLL pseudo-module",
-        None => "not in any module",
+        Some(m) if !m.host => "no lifted function starts there".to_string(),
+        Some(_) => "inside a system DLL pseudo-module".to_string(),
+        None => format!("not in any module: {error:#}"),
     };
     fatal(format_args!(
         "call or jump to {} ({what}), returning to {}\n{}",

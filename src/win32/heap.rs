@@ -102,6 +102,14 @@ impl Heap {
         self.used.contains_key(&addr)
     }
 
+    /// Start and requested size of the block containing `addr`.
+    pub fn block_containing(&self, addr: u32) -> Option<(u32, u32)> {
+        self.used
+            .iter()
+            .find(|&(&start, block)| addr >= start && addr - start < block.requested)
+            .map(|(&start, block)| (start, block.requested))
+    }
+
     /// `HeapReAlloc`: grows or shrinks in place when possible, otherwise
     /// moves the block (unless `HEAP_REALLOC_IN_PLACE_ONLY`).
     pub fn realloc(&mut self, mem: &GuestMemory, addr: u32, size: u32, flags: u32) -> Option<u32> {
@@ -226,6 +234,11 @@ impl Heaps {
     /// The heap that owns block `addr`, if any.
     pub fn owner_of(&mut self, addr: u32) -> Option<&mut Heap> {
         self.heaps.values_mut().find(|h| h.owns(addr))
+    }
+
+    /// Start and size of the heap block, of any heap, containing `addr`.
+    pub fn block_containing(&self, addr: u32) -> Option<(u32, u32)> {
+        self.heaps.values().find_map(|h| h.block_containing(addr))
     }
 }
 

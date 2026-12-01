@@ -29,6 +29,7 @@
 pub mod backtrace;
 pub mod code;
 pub mod dispatch;
+pub mod dynamic;
 pub mod fault;
 pub mod pipeline;
 pub mod runner;
@@ -62,6 +63,8 @@ pub struct Runtime {
     /// `--fake-import` overrides, by import stub address.
     pub fakes: std::collections::HashMap<u32, FakeImport>,
     pub log: Option<LogHook>,
+    /// Memory blocks whose code was lifted at run time.
+    pub dynamic: dynamic::DynamicRegions,
 }
 
 /// Mirrors the engine's log on stdout as it is written: UE2 buffers its log
@@ -323,16 +326,28 @@ pub unsafe fn call_guest(cpu: &mut Cpu, target: u32, args: &[u32]) -> Result<u32
     esp = esp.wrapping_sub(4);
     let _ = process.mem.write_u32(esp, HOST_RETURN);
     cpu.regs[ESP] = esp;
+    // SAFETY: guaranteed by the caller.
+    unsafe { call_pushed(cpu, target) }?;
+    cpu.regs[ESP] = esp0;
+    Ok(cpu.regs[EAX])
+}
+
+/// Runs guest code at `target` as if a guest `call` had just transferred
+/// control to it: `[ESP]` already holds [`HOST_RETURN`] with the arguments
+/// above it. On success the callee has returned to the host and ESP is
+/// past the return address (and past the arguments for stdcall callees).
+///
+/// # Safety
+/// `cpu` must be run by the runtime on the current thread.
+pub unsafe fn call_pushed(cpu: &mut Cpu, target: u32) -> Result<(), Unwinding> {
+    let slot = cpu.regs[ESP];
     cpu.ret_addr = NO_RETURN;
     // SAFETY: guaranteed by the caller.
     unsafe { dispatch::xiii_dispatch(cpu, target) };
-    let site = Site { ret: HOST_RETURN, slot: esp, entry_esp: None, function: None };
+    let site = Site { ret: HOST_RETURN, slot, entry_esp: None, function: None };
     // SAFETY: guaranteed by the caller.
     match unsafe { resolve(cpu, site) } {
-        Action::Continue => {
-            cpu.regs[ESP] = esp0;
-            Ok(cpu.regs[EAX])
-        }
+        Action::Continue => Ok(()),
         Action::Propagate | Action::Resume => Err(Unwinding),
     }
 }
