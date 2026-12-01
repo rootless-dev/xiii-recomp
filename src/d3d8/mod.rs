@@ -17,9 +17,9 @@
 //! A device renders into its own back buffer texture. `Present` draws the
 //! back buffer, through the device and display gamma ramps, into the next
 //! drawable of the `CAMetalLayer` of the device window, sized to the back
-//! buffer (Core Animation scales it to the window). The layer is either
-//! attached with [`attach_layer`] or found through the source installed
-//! with [`set_layer_source`]; without one `Present` only ends the frame.
+//! buffer (Core Animation scales it to the window). The layer is the one
+//! the source installed with [`set_layer_source`] reports for that
+//! window; without one `Present` only ends the frame.
 //! Observers registered with [`on_present`] see every presented frame.
 //!
 //! Display modes come from the Win32 display settings: the adapter lists
@@ -64,7 +64,7 @@ pub fn log_once(what: &str) {
 struct Layer {
     layer: Retained<CAMetalLayer>,
     /// Found through the layer source, which then decides when it goes
-    /// away; a layer attached with [`attach_layer`] stays until
+    /// away; a layer attached with `attach_layer` stays until
     /// [`detach_layer`].
     from_source: bool,
 }
@@ -80,11 +80,13 @@ fn layers() -> &'static Mutex<HashMap<u32, Layer>> {
 
 /// Makes `layer` (a `CAMetalLayer *`) the presentation target of the
 /// window `hwnd` until [`detach_layer`], whatever the layer source
-/// reports. The layer is retained and configured for the Metal device
-/// (BGRA8 drawables); `Present` sizes its drawables to the back buffer.
+/// reports: a window without a window system behind it. The layer is
+/// retained and configured for the Metal device (BGRA8 drawables);
+/// `Present` sizes its drawables to the back buffer.
 ///
 /// # Safety
 /// `layer` must point to a live `CAMetalLayer`.
+#[cfg(test)]
 pub unsafe fn attach_layer(hwnd: u32, layer: *mut c_void) -> bool {
     unsafe { insert_layer(hwnd, layer, false) }
 }
@@ -116,9 +118,9 @@ fn layer_source() -> &'static Mutex<Option<LayerSource>> {
 }
 
 /// Lets devices find the layer of their window by themselves: at every
-/// `Present` a device whose window has no layer attached with
-/// [`attach_layer`] asks `source`, and a layer the source no longer
-/// reports (the window was destroyed) is detached.
+/// `Present` a device whose window has no explicitly attached layer asks
+/// `source`, and a layer the source no longer reports (the window was
+/// destroyed) is detached.
 pub fn set_layer_source(source: LayerSource) {
     *layer_source().lock().unwrap() = Some(source);
 }
