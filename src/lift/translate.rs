@@ -602,8 +602,9 @@ impl<'a, M: Module> Tr<'a, M> {
         }
     }
 
+    /// Jumps to code outside the function, which may read the flags.
     fn tail_static(&mut self, target: u32) {
-        self.sync_out(0);
+        self.sync_out(ALL);
         self.call_static(target);
         self.exit();
     }
@@ -1213,7 +1214,7 @@ impl<'a, M: Module> Tr<'a, M> {
                 let sp = self.reg32(ESP);
                 let sp = self.b.ins().iadd_imm_s(sp, 4 + extra);
                 self.set_reg32(ESP, sp);
-                self.sync_out(0);
+                self.sync_out(if self.cfg.returns_flags { ALL } else { 0 });
                 self.exit();
             }
             _ => return self.simd(ins),
@@ -1965,34 +1966,41 @@ impl<'a, M: Module> Tr<'a, M> {
         };
         let fallback = self.b.create_block();
         self.b.set_cold_block(fallback);
-        let blocks: Vec<Option<Block>> =
-            table.iter().map(|t| self.cfg.block_at.get(t).map(|&bi| self.blocks[bi])).collect();
+        // Targets outside the function are tail calls, like other exits.
+        let mut exits = Vec::new();
+        let mut unique: HashMap<u32, Block> = HashMap::new();
+        let blocks: Vec<Block> = table
+            .iter()
+            .map(|&t| match unique.get(&t) {
+                Some(&blk) => blk,
+                None => {
+                    let blk = self.branch_block(t, &mut exits);
+                    unique.insert(t, blk);
+                    blk
+                }
+            })
+            .collect();
         let indexed = ins.op_kind(0) == OpKind::Memory
             && ins.memory_base() == Register::None
             && ins.memory_index() != Register::None
             && ins.memory_index_scale() == 4
-            && ins.memory_segment() != Register::FS
-            && blocks.iter().all(Option::is_some);
+            && ins.memory_segment() != Register::FS;
         if indexed {
             let idx = self.get_reg(ins.memory_index());
             let default = self.b.func.dfg.block_call(fallback, &[]);
-            let calls: Vec<_> =
-                blocks.iter().map(|blk| self.b.func.dfg.block_call(blk.unwrap(), &[])).collect();
+            let calls: Vec<_> = blocks.iter().map(|&blk| self.b.func.dfg.block_call(blk, &[])).collect();
             let jt = self.b.create_jump_table(JumpTableData::new(default, &calls));
             self.b.ins().br_table(idx, jt);
         } else {
             let mut switch = Switch::new();
-            for (t, blk) in table.iter().zip(&blocks) {
-                if let Some(blk) = blk {
-                    if !switch.entries().contains_key(&u128::from(*t)) {
-                        switch.set_entry(u128::from(*t), *blk);
-                    }
-                }
+            for (&t, &blk) in &unique {
+                switch.set_entry(u128::from(t), blk);
             }
             switch.emit(&mut self.b, target, fallback);
         }
         self.b.switch_to_block(fallback);
         self.tail_dynamic(target);
+        self.emit_exits(exits);
     }
 }
 

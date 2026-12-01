@@ -19,7 +19,7 @@ mod x87;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -58,22 +58,24 @@ pub trait Resolver {
         let _ = slot;
         None
     }
-}
 
-/// A resolver that knows no symbols: every call goes through dispatch.
-pub struct NoResolver;
-
-impl Resolver for NoResolver {
-    fn function_symbol(&self, _guest: u32) -> Option<String> {
-        None
+    /// The function entered at `entry` hands flags back to its callers:
+    /// its `ret` must store EFLAGS. Calling conventions make flags dead
+    /// across calls, but hand-written code (the CRT's math helpers, for
+    /// example) returns results in flags; see [`flag_returning_call_targets`].
+    fn returns_flags(&self, entry: u32) -> bool {
+        let _ = entry;
+        false
     }
 }
 
-/// A resolver backed by a map of guest entry points to symbols.
+/// A resolver backed by maps.
 #[derive(Default)]
 pub struct MapResolver {
     pub functions: HashMap<u32, String>,
     pub imports: HashMap<u32, String>,
+    /// Entry points of functions that return flags.
+    pub flag_returning: HashSet<u32>,
 }
 
 impl Resolver for MapResolver {
@@ -84,6 +86,30 @@ impl Resolver for MapResolver {
     fn import_symbol(&self, slot: u32) -> Option<String> {
         self.imports.get(&slot).cloned()
     }
+
+    fn returns_flags(&self, entry: u32) -> bool {
+        self.flag_returning.contains(&entry)
+    }
+}
+
+/// Targets of the direct calls in `input` after which some flag is read
+/// before being written: those callees return flags (see
+/// [`Resolver::returns_flags`]).
+pub fn flag_returning_call_targets(input: &LiftInput) -> Result<Vec<u32>> {
+    let cfg = cfg::Cfg::build(input, false)?;
+    let mut targets: Vec<u32> = cfg
+        .insns
+        .iter()
+        .filter(|i| {
+            i.ins.flow_control() == iced_x86::FlowControl::Call
+                && i.ins.op_kind(0) == iced_x86::OpKind::NearBranch32
+                && i.live_after != 0
+        })
+        .map(|i| i.ins.near_branch32())
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    Ok(targets)
 }
 
 /// Conventional symbol name of the recompiled function entered at `guest`.
@@ -137,7 +163,8 @@ pub fn translate<M: Module>(
     input: &LiftInput,
     resolver: &dyn Resolver,
 ) -> Result<LiftReport> {
-    let cfg = cfg::Cfg::build(input)?;
+    let returns_flags = resolver.returns_flags(input.function.entry);
+    let cfg = cfg::Cfg::build(input, returns_flags)?;
     ctx.func.signature = guest_signature(module);
     translate::translate(module, &mut ctx.func, fctx, &cfg, input, resolver)
 }
@@ -153,6 +180,7 @@ pub struct Lifted {
 
 /// Declares `name` as an exported function of `module`, translates `input`
 /// and defines the function body.
+#[allow(dead_code, reason = "entry point for object-file output, not wired yet")]
 pub fn lift_into<M: Module>(
     module: &mut M,
     ctx: &mut Context,
@@ -290,14 +318,11 @@ impl JitLifter {
     }
 
     /// Host entry point of a finalized function.
+    #[allow(dead_code, reason = "used by the runtime once it is wired to the lifter")]
     pub fn function(&self, id: FuncId) -> GuestFn {
         let ptr = self.module.get_finalized_function(id);
         // SAFETY: every function in this module was declared with the
         // guest signature, which is `extern "C" fn(*mut Cpu)`.
         unsafe { std::mem::transmute::<*const u8, GuestFn>(ptr) }
-    }
-
-    pub fn module(&mut self) -> &mut JITModule {
-        &mut self.module
     }
 }

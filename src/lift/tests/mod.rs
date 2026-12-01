@@ -78,6 +78,27 @@ extern "C" fn test_interrupt(_cpu: *mut Cpu, eip: u32, vector: u32) {
     record(Event::Interrupt(eip, vector));
 }
 
+/// Helpers that record [`Event`]s instead of aborting, and a dispatch
+/// through the functions registered with [`register`].
+pub fn test_symbols() -> Vec<(&'static str, *const u8)> {
+    vec![
+        (super::helpers::DISPATCH.name, test_dispatch as *const u8),
+        (super::helpers::UNIMPLEMENTED.name, test_unimplemented as *const u8),
+        (super::helpers::DIVIDE_ERROR.name, test_divide_error as *const u8),
+        (super::helpers::INTERRUPT.name, test_interrupt as *const u8),
+    ]
+}
+
+/// Makes `f` the dispatch target for `guest` on the machine owning `cpu`.
+pub fn register(cpu: &Cpu, guest: u32, f: GuestFn) {
+    let key = cpu as *const Cpu as usize;
+    DISPATCH.with(|d| d.borrow_mut().insert((key, guest), f));
+}
+
+pub fn clear_events() {
+    EVENTS.with(|e| e.borrow_mut().clear());
+}
+
 /// Assembles 32-bit code placed at `ip`.
 pub fn asm(ip: u32, body: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
     let mut a = CodeAssembler::new(32).unwrap();
@@ -113,21 +134,17 @@ pub struct Machine {
     pub imports: HashMap<u32, String>,
     /// Entry points the resolver does not know: calls to them dispatch.
     pub unresolved: Vec<u32>,
+    /// Entry points of functions that return flags.
+    pub flag_returning: Vec<u32>,
 }
 
 impl Machine {
     pub fn new() -> Machine {
-        EVENTS.with(|e| e.borrow_mut().clear());
+        clear_events();
         let mut mem = vec![0u8; MEM_SIZE];
         let mut cpu = Box::new(Cpu::new(mem.as_mut_ptr()));
         cpu.regs[ESP] = STACK_TOP;
-        let jit = JitLifter::with_symbols(&[
-            (super::helpers::DISPATCH.name, test_dispatch as *const u8),
-            (super::helpers::UNIMPLEMENTED.name, test_unimplemented as *const u8),
-            (super::helpers::DIVIDE_ERROR.name, test_divide_error as *const u8),
-            (super::helpers::INTERRUPT.name, test_interrupt as *const u8),
-        ])
-        .unwrap();
+        let jit = JitLifter::with_symbols(&test_symbols()).unwrap();
         Machine {
             mem,
             cpu,
@@ -137,6 +154,7 @@ impl Machine {
             main: None,
             imports: HashMap::new(),
             unresolved: Vec::new(),
+            flag_returning: Vec::new(),
         }
     }
 
@@ -172,10 +190,6 @@ impl Machine {
         self.write(addr, &v.to_le_bytes());
     }
 
-    pub fn r8(&self, addr: u32) -> u8 {
-        self.mem[addr as usize]
-    }
-
     pub fn r16(&self, addr: u32) -> u16 {
         u16::from_le_bytes(self.read(addr, 2).try_into().unwrap())
     }
@@ -204,7 +218,11 @@ impl Machine {
     /// Lifts the functions `[entry, end)` (one block each) already placed
     /// in memory; calls between them resolve to each other.
     pub fn lift(&mut self, functions: &[(u32, u32)]) -> Vec<GuestFn> {
-        let mut resolver = MapResolver { imports: self.imports.clone(), ..MapResolver::default() };
+        let mut resolver = MapResolver {
+            imports: self.imports.clone(),
+            flag_returning: self.flag_returning.iter().copied().collect(),
+            ..MapResolver::default()
+        };
         for &(entry, _) in functions {
             if !self.unresolved.contains(&entry) {
                 resolver.functions.insert(entry, guest_symbol(entry));
@@ -225,9 +243,8 @@ impl Machine {
         }
         self.jit.finalize().unwrap();
         let fns: Vec<GuestFn> = ids.iter().map(|&id| self.jit.function(id)).collect();
-        let key = &*self.cpu as *const Cpu as usize;
         for (&(entry, _), &f) in functions.iter().zip(&fns) {
-            DISPATCH.with(|d| d.borrow_mut().insert((key, entry), f));
+            register(&self.cpu, entry, f);
         }
         fns
     }

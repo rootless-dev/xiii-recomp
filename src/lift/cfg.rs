@@ -1,6 +1,6 @@
 //! Decoding, basic-block recovery and arithmetic-flag liveness.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
 use iced_x86::{
@@ -46,10 +46,12 @@ pub struct Cfg {
     pub entry_block: usize,
     /// The function contains x87 instructions.
     pub uses_fpu: bool,
+    /// `ret` hands the flags back to the caller.
+    pub returns_flags: bool,
 }
 
 impl Cfg {
-    pub fn build(input: &LiftInput) -> Result<Cfg> {
+    pub fn build(input: &LiftInput, returns_flags: bool) -> Result<Cfg> {
         let insns = decode(input);
         let index_at: HashMap<u32, usize> =
             insns.iter().enumerate().map(|(i, insn)| (insn.ins.ip32(), i)).collect();
@@ -95,19 +97,24 @@ impl Cfg {
             blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
 
         // Successor edges and the flags live where control leaves the function.
+        // Calls and returns follow the calling conventions, so flags are dead
+        // there; a jump into code outside the function (shared tails of
+        // hand-written code, for example) may still read them.
         let mut exit_live = vec![0u8; blocks.len()];
         for (bi, block) in blocks.iter_mut().enumerate() {
             let ins = &insns[block.end - 1].ins;
             let mut succs = Vec::new();
             if falls_through(ins) {
-                if let Some(&next) = block_at.get(&ins.next_ip32()) {
-                    succs.push(next);
+                match block_at.get(&ins.next_ip32()) {
+                    Some(&next) => succs.push(next),
+                    None => exit_live[bi] = ALL,
                 }
             }
             match ins.flow_control() {
                 FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
-                    if let Some(&t) = block_at.get(&ins.near_branch32()) {
-                        succs.push(t);
+                    match block_at.get(&ins.near_branch32()) {
+                        Some(&t) => succs.push(t),
+                        None => exit_live[bi] = ALL,
                     }
                 }
                 FlowControl::IndirectBranch => {
@@ -120,6 +127,7 @@ impl Cfg {
                     // land anywhere: keep every flag.
                     exit_live[bi] = ALL;
                 }
+                FlowControl::Return if returns_flags => exit_live[bi] = ALL,
                 _ => {}
             }
             succs.sort_unstable();
@@ -129,7 +137,7 @@ impl Cfg {
 
         let uses_fpu = insns.iter().any(|i| is_x87(&i.ins));
         let entry_block = block_at[&input.function.entry];
-        let mut cfg = Cfg { insns, blocks, block_at, entry_block, uses_fpu };
+        let mut cfg = Cfg { insns, blocks, block_at, entry_block, uses_fpu, returns_flags };
         cfg.flag_liveness(&exit_live);
         Ok(cfg)
     }
@@ -164,27 +172,59 @@ impl Cfg {
 }
 
 fn decode(input: &LiftInput) -> Vec<Insn> {
-    let mut seen = HashMap::new();
-    let mut insns = Vec::new();
-    for block in &input.function.blocks {
-        let mut ip = block.start;
-        while ip < block.end && !seen.contains_key(&ip) {
+    let mut insns: Vec<Insn> = decode_reachable(input)
+        .into_iter()
+        .map(|ins| {
+            let (uses, defs) = if ins.code() == Code::INVALID { (0, 0) } else { flag_effects(&ins) };
+            Insn { ins, uses, defs, live_after: 0 }
+        })
+        .collect();
+    insns.sort_by_key(|i| i.ins.ip32());
+    insns
+}
+
+/// Decodes the instructions of a function reachable from its block starts
+/// and switch targets by following direct branches and fall-through within
+/// its blocks, so that data between code is not decoded. A start inside an
+/// already decoded instruction is ignored.
+pub fn decode_reachable(input: &LiftInput) -> Vec<Instruction> {
+    let blocks = &input.function.blocks;
+    let in_function = |a: u32| blocks.iter().any(|b| a >= b.start && a < b.end);
+    // Decoded instructions by start address, with their end.
+    let mut decoded: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut work: Vec<u32> = blocks.iter().rev().map(|b| b.start).collect();
+    work.extend(input.switch_tables.values().flatten().copied());
+    work.push(input.function.entry);
+    while let Some(start) = work.pop() {
+        let mut ip = start;
+        loop {
+            if !in_function(ip) || decoded.contains_key(&ip) {
+                break;
+            }
+            if decoded.range(..ip).next_back().is_some_and(|(_, &end)| end > ip) {
+                break;
+            }
             let offset = ip.wrapping_sub(input.code_base) as usize;
             let bytes = input.code.get(offset..).unwrap_or(&[]);
-            let mut decoder = Decoder::with_ip(32, bytes, u64::from(ip), DecoderOptions::NONE);
-            let ins = decoder.decode();
-            seen.insert(ip, ());
-            let invalid = ins.code() == Code::INVALID;
-            let (uses, defs) = if invalid { (0, 0) } else { flag_effects(&ins) };
-            insns.push(Insn { ins, uses, defs, live_after: 0 });
-            if invalid {
+            let ins = Decoder::with_ip(32, bytes, u64::from(ip), DecoderOptions::NONE).decode();
+            decoded.insert(ip, ins.next_ip32());
+            out.push(ins);
+            if ins.code() == Code::INVALID {
+                break;
+            }
+            if matches!(ins.flow_control(), FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch)
+                && ins.op_kind(0) == OpKind::NearBranch32
+            {
+                work.push(ins.near_branch32());
+            }
+            if !falls_through(&ins) {
                 break;
             }
             ip = ins.next_ip32();
         }
     }
-    insns.sort_by_key(|i| i.ins.ip32());
-    insns
+    out
 }
 
 /// Intra-function control transfer targets of an instruction.

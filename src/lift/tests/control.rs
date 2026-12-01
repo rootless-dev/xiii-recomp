@@ -192,6 +192,47 @@ fn indirect_jump_materialises_flags_for_dispatch() {
     }
 }
 
+#[test]
+fn flags_cross_direct_jump_exits_and_flag_returning_calls() {
+    let mut m = Machine::new();
+    // Reads CF on entry: reached by a direct jump with CF live.
+    let reads_cf = m.place(F2, |a| {
+        a.setb(al)?;
+        a.movzx(eax, al)?;
+        a.ret()
+    });
+    // Hands the result of a comparison back in the flags.
+    let compares = m.place(F3, |a| {
+        a.cmp(eax, ebx)?;
+        a.ret()
+    });
+    let caller = m.place(CODE, |a| {
+        a.call(u64::from(F3))?;
+        a.seta(cl)?;
+        a.movzx(ecx, cl)?;
+        a.cmp(ebx, eax)?;
+        a.jmp(u64::from(F2))
+    });
+    let input_function = super::Function {
+        entry: CODE,
+        blocks: vec![super::Block { start: caller.0, end: caller.1 }],
+    };
+    let tables = std::collections::HashMap::new();
+    let input =
+        super::LiftInput { function: &input_function, code: &m.mem, code_base: 0, switch_tables: &tables };
+    assert_eq!(super::super::flag_returning_call_targets(&input).unwrap(), vec![F3]);
+    m.flag_returning.push(F3);
+    let f = m.lift(&[caller, reads_cf, compares])[0];
+    for (x, y) in [(1u32, 2u32), (2, 1), (7, 7)] {
+        m.cpu.regs[ESP] = STACK_TOP;
+        m.cpu.regs[EAX] = x;
+        m.cpu.regs[EBX] = y;
+        m.call(f, &[]);
+        assert_eq!(m.cpu.regs[ECX], u32::from(x > y), "seta after the call: {x} vs {y}");
+        assert_eq!(m.cpu.regs[EAX], u32::from(y < x), "CF across the jump: {y} vs {x}");
+    }
+}
+
 /// A switch with four cases and a default, through `jmp [eax*4 + table]`.
 fn switch_function(m: &mut Machine, table: u32) -> (u32, u32, u32, Vec<u32>) {
     let (code, labels) = asm_labels(CODE, |a| {

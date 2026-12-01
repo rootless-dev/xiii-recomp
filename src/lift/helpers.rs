@@ -82,7 +82,9 @@ pub const FNSAVE: Helper = helper("xiii_fnsave", &[Ty::Ptr, Ty::Ptr], None);
 /// `fn(cpu, host_ptr)`: `frstor`.
 pub const FRSTOR: Helper = helper("xiii_frstor", &[Ty::Ptr, Ty::Ptr], None);
 
-/// Every helper lifted code may reference.
+/// Every helper lifted code may reference: the symbols a runtime linking
+/// object-file output must provide.
+#[allow(dead_code, reason = "for runtimes linking object-file output")]
 pub const ALL: &[Helper] = &[
     DISPATCH,
     UNIMPLEMENTED,
@@ -144,6 +146,7 @@ static GUEST_FUNCTIONS: LazyLock<RwLock<HashMap<u32, GuestFn>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Makes `f` the target of the default dispatch for guest address `guest`.
+#[allow(dead_code, reason = "used by the runtime once it is wired to the lifter")]
 pub fn register_guest_function(guest: u32, f: GuestFn) {
     GUEST_FUNCTIONS.write().unwrap().insert(guest, f);
 }
