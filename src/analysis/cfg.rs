@@ -7,7 +7,7 @@ use iced_x86::{InstructionInfoFactory, OpAccess, OpKind, Register};
 
 use super::decode::Flow;
 use super::discover::{Engine, Insn, Seed};
-use super::{Block, Function};
+use super::{Block, EntryKind, Function};
 
 pub(super) struct Graph {
     /// Every non-dead entry, sorted.
@@ -139,6 +139,19 @@ impl Graph {
     fn may_return(&self, engine: &Engine, entry: u32, returns: &HashSet<u32>) -> bool {
         let mut seen = HashSet::new();
         let mut work = vec![entry];
+        // A C++ catch continuation is only reached through its address
+        // (`mov eax, offset continuation` in a catch funclet) but runs in
+        // the frame of the function it is laid out in, and may return from
+        // it: a function whose try block always throws still returns.
+        // Address-taken code between this entry and the next function that
+        // is called or exported counts as part of the function.
+        for (&at, &seed) in engine.entries.range(entry + 1..) {
+            match seed {
+                Seed::Function(EntryKind::CodePointer) => work.push(at),
+                Seed::Function(EntryKind::DataPointer) | Seed::Dead => {}
+                Seed::Function(_) => break,
+            }
+        }
         let callee_returns = |callee: u32| {
             !engine.noreturn.contains(&callee) && (returns.contains(&callee) || !engine.entries.contains_key(&callee))
         };
