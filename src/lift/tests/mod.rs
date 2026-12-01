@@ -11,8 +11,8 @@ mod x87;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use iced_x86::IcedError;
-use iced_x86::code_asm::CodeAssembler;
+use iced_x86::code_asm::{CodeAssembler, CodeLabel};
+use iced_x86::{BlockEncoderOptions, IcedError};
 
 use super::{Block, Function, JitLifter, LiftInput, LiftReport, MapResolver, guest_symbol};
 use crate::cpu::{Cpu, ESP, GuestFn};
@@ -85,6 +85,21 @@ pub fn asm(ip: u32, body: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedErro
     a.assemble(u64::from(ip)).unwrap()
 }
 
+/// Assembles code at `ip` and returns it with the addresses of the labels
+/// `body` returns.
+pub fn asm_labels(
+    ip: u32,
+    body: impl FnOnce(&mut CodeAssembler) -> Result<Vec<CodeLabel>, IcedError>,
+) -> (Vec<u8>, Vec<u32>) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let labels = body(&mut a).unwrap();
+    let result = a
+        .assemble_options(u64::from(ip), BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+        .unwrap();
+    let addrs = labels.iter().map(|l| result.label_ip(l).unwrap() as u32).collect();
+    (result.inner.code_buffer, addrs)
+}
+
 /// A guest memory, a CPU and a JIT to lift code into.
 pub struct Machine {
     pub mem: Vec<u8>,
@@ -94,6 +109,10 @@ pub struct Machine {
     pub reports: Vec<LiftReport>,
     /// The function lifted by the last [`Machine::run`].
     pub main: Option<GuestFn>,
+    /// Import slots the resolver maps to symbols.
+    pub imports: HashMap<u32, String>,
+    /// Entry points the resolver does not know: calls to them dispatch.
+    pub unresolved: Vec<u32>,
 }
 
 impl Machine {
@@ -109,7 +128,16 @@ impl Machine {
             (super::helpers::INTERRUPT.name, test_interrupt as *const u8),
         ])
         .unwrap();
-        Machine { mem, cpu, jit, switch_tables: HashMap::new(), reports: Vec::new(), main: None }
+        Machine {
+            mem,
+            cpu,
+            jit,
+            switch_tables: HashMap::new(),
+            reports: Vec::new(),
+            main: None,
+            imports: HashMap::new(),
+            unresolved: Vec::new(),
+        }
     }
 
     pub fn write(&mut self, addr: u32, bytes: &[u8]) {
@@ -176,9 +204,11 @@ impl Machine {
     /// Lifts the functions `[entry, end)` (one block each) already placed
     /// in memory; calls between them resolve to each other.
     pub fn lift(&mut self, functions: &[(u32, u32)]) -> Vec<GuestFn> {
-        let mut resolver = MapResolver::default();
+        let mut resolver = MapResolver { imports: self.imports.clone(), ..MapResolver::default() };
         for &(entry, _) in functions {
-            resolver.functions.insert(entry, guest_symbol(entry));
+            if !self.unresolved.contains(&entry) {
+                resolver.functions.insert(entry, guest_symbol(entry));
+            }
         }
         let mut ids = Vec::new();
         for &(entry, end) in functions {
