@@ -1,4 +1,5 @@
 mod analysis;
+mod audio;
 mod cpu;
 mod d3d8;
 mod disc;
