@@ -650,6 +650,28 @@ impl<'a, M: Module> Tr<'a, M> {
         self.exit();
     }
 
+    /// An indirect jump the analysis could not resolve (hand-written code
+    /// indexing a table from a negative key, for example) often lands on a
+    /// block of the same function: those continue in this host frame, as
+    /// long as the stack is still this function's. Anything else leaves
+    /// through [`Self::tail_dynamic`].
+    fn unresolved_jump(&mut self, target: Value) {
+        let esp = self.reg32(ESP);
+        let own_stack = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, esp, self.entry_esp);
+        let local = self.b.create_block();
+        let leave = self.b.create_block();
+        self.b.set_cold_block(leave);
+        self.b.ins().brif(own_stack, local, &[], leave, &[]);
+        self.b.switch_to_block(local);
+        let mut switch = Switch::new();
+        for (i, block) in self.cfg.blocks.iter().enumerate() {
+            switch.set_entry(u128::from(block.start), self.blocks[i]);
+        }
+        switch.emit(&mut self.b, target, leave);
+        self.b.switch_to_block(leave);
+        self.tail_dynamic(target);
+    }
+
     /// After a guest call returned to the host: checks that the callee
     /// returned to this call site (return address `ret` pushed at `slot`)
     /// and otherwise lets the runtime decide whether to continue, return
@@ -2082,7 +2104,7 @@ impl<'a, M: Module> Tr<'a, M> {
         let target = self.get(lt, I32);
         self.fpu_normalize();
         let Some(table) = table else {
-            self.tail_dynamic(target);
+            self.unresolved_jump(target);
             return;
         };
         let fallback = self.b.create_block();
