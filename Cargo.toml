@@ -6,4 +6,5 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 flate2 = "1.1.11"
+libc = "0.2.191"
 md-5 = "0.11.0"
