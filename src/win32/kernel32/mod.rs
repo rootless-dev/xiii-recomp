@@ -147,3 +147,120 @@ pub fn put_u32(mem: &GuestMemory, ptr: u32, value: u32) -> Result<(), Fault> {
 pub fn fail<T>(ctx: &mut Ctx, code: u32, value: T) -> T {
     ctx.fail(code, value)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::win32::testing::TestEnv;
+
+    /// Wide-character entry points and the simple calls that share their
+    /// implementation with an already tested sibling.
+    #[test]
+    fn wide_variants_and_simple_calls() {
+        let mut env = TestEnv::new();
+        std::fs::write(env.dir.path().join("System/a.txt"), b"x").unwrap();
+        let buf = env.alloc(520);
+        assert_eq!(env.call("kernel32", "GetCurrentDirectoryW", &[260, buf]), 14);
+        assert_eq!(env.read_wstr(buf), "C:\\XIII\\System");
+        let file = env.wstr("A.TXT");
+        assert_eq!(env.call("kernel32", "GetFileAttributesW", &[file]), 0x20);
+        assert_eq!(env.call("kernel32", "SetFileAttributesW", &[file, 0x80]), 1);
+        assert_eq!(env.call("kernel32", "GetFullPathNameW", &[file, 260, buf, 0]), 20);
+        assert_eq!(env.read_wstr(buf), "C:\\XIII\\System\\A.TXT");
+        let moved = env.wstr("b.txt");
+        assert_eq!(env.call("kernel32", "MoveFileW", &[file, moved]), 1);
+        assert_eq!(env.call("kernel32", "DeleteFileW", &[moved]), 1);
+        let dir = env.wstr("Sub");
+        assert_eq!(env.call("kernel32", "CreateDirectoryW", &[dir, 0]), 1);
+        assert_eq!(env.call("kernel32", "SetCurrentDirectoryW", &[dir]), 1);
+        let up = env.wstr("..");
+        assert_eq!(env.call("kernel32", "SetCurrentDirectoryW", &[up]), 1);
+        assert_eq!(env.call("kernel32", "RemoveDirectoryW", &[dir]), 1);
+        let root = env.wstr("C:\\");
+        assert_eq!(env.call("kernel32", "GetDriveTypeW", &[root]), 3);
+
+        let name = env.wstr("TEMP");
+        assert_eq!(env.call("kernel32", "GetEnvironmentVariableW", &[name, buf, 260]), 12);
+        assert_eq!(env.read_wstr(buf), "C:\\XIII\\Temp");
+        let value = env.wstr("D:\\tmp");
+        assert_eq!(env.call("kernel32", "SetEnvironmentVariableW", &[name, value]), 1);
+        assert_eq!(env.call("kernel32", "GetEnvironmentVariableW", &[name, buf, 260]), 6);
+        let block = env.call("kernel32", "GetEnvironmentStringsA", &[]);
+        assert_ne!(block, 0);
+        let startup = env.alloc(68);
+        env.call("kernel32", "GetStartupInfoW", &[startup]);
+        assert_eq!(env.u32_at(startup), 68);
+        let text = env.wstr("wide debug line");
+        env.call("kernel32", "OutputDebugStringW", &[text]);
+
+        let event = env.wstr("WideEvent");
+        let e = env.call("kernel32", "CreateEventW", &[0, 1, 1, event]);
+        assert_eq!(env.call("kernel32", "WaitForSingleObjectEx", &[e, 0, 0]), 0);
+        let m = env.call("kernel32", "CreateMutexW", &[0, 0, 0]);
+        assert_eq!(env.call("kernel32", "WaitForSingleObject", &[m, 0]), 0);
+        let s = env.call("kernel32", "CreateSemaphoreW", &[0, 0, 1, 0]);
+        assert_eq!(env.call("kernel32", "WaitForSingleObject", &[s, 0]), 0x102);
+
+        let out = env.call("kernel32", "GetStdHandle", &[-11i32 as u32]);
+        let written = env.alloc(4);
+        assert_eq!(env.call("kernel32", "WriteConsoleW", &[out, text, 4, written, 0]), 1);
+        assert_eq!(env.u32_at(written), 4);
+        assert_eq!(env.call("kernel32", "SetConsoleMode", &[out, 3]), 1);
+        let input = env.call("kernel32", "GetStdHandle", &[-10i32 as u32]);
+        assert_eq!(env.call("kernel32", "PeekConsoleInputA", &[input, buf, 1, written]), 1);
+        assert_eq!(env.u32_at(written), 0);
+        assert_eq!(env.call("kernel32", "SetConsoleCtrlHandler", &[0, 1]), 1);
+        assert_eq!(env.call("kernel32", "GetConsoleCP", &[]), 437);
+        assert_eq!(env.call("kernel32", "GetConsoleOutputCP", &[]), 437);
+        assert_eq!(env.call("kernel32", "GetOEMCP", &[]), 437);
+
+        for f in ["GetSystemDefaultLCID", "GetThreadLocale", "GetUserDefaultLangID", "GetSystemDefaultLangID"] {
+            assert_eq!(env.call("kernel32", f, &[]), 0x409, "{f}");
+        }
+        assert_eq!(env.call("kernel32", "IsValidLocale", &[0x409, 2]), 1);
+        assert_eq!(env.call("kernel32", "IsValidLocale", &[0x411, 2]), 0);
+        assert_eq!(env.call("kernel32", "IsDBCSLeadByte", &[0x81]), 0);
+        assert_eq!(env.call("kernel32", "GetCurrentProcessId", &[]), crate::win32::thread::PROCESS_ID);
+        assert_eq!(env.call("kernel32", "SetHandleCount", &[40]), 40);
+        assert_eq!(env.call("kernel32", "Beep", &[440, 1]), 1);
+        assert_eq!(env.call("kernel32", "TerminateProcess", &[0x1234, 1]), 0);
+        assert_eq!(env.call("kernel32", "CreateProcessW", &[0; 10]), 0);
+        let range = env.alloc(8);
+        assert_eq!(env.call("kernel32", "GetProcessWorkingSetSize", &[0xFFFF_FFFF, range, range + 4]), 1);
+        assert!(env.u32_at(range) < env.u32_at(range + 4));
+        let st = env.alloc(16);
+        assert_eq!(env.call("kernel32", "SetSystemTime", &[st]), 0);
+
+        let record = env.alloc(16);
+        env.mem().write_u32(record, 0xC000_0005).unwrap();
+        env.mem().write_u32(record + 12, 0x0040_1234).unwrap();
+        let pointers = env.alloc(8);
+        env.mem().write_u32(pointers, record).unwrap();
+        assert_eq!(env.call("kernel32", "UnhandledExceptionFilter", &[pointers]), 1);
+    }
+
+    #[test]
+    fn memory_aliases_and_module_ex_variants() {
+        let mut env = TestEnv::new();
+        let h = env.call("kernel32", "LocalAlloc", &[0, 16]);
+        assert_eq!(env.call("kernel32", "LocalLock", &[h]), h);
+        assert_eq!(env.call("kernel32", "LocalHandle", &[h]), h);
+        assert_eq!(env.call("kernel32", "GlobalHandle", &[h]), h);
+        assert_eq!(env.call("kernel32", "LocalUnlock", &[h]), 0);
+        let g = env.call("kernel32", "GlobalReAlloc", &[h, 64, 0x40]);
+        assert_eq!(env.call("kernel32", "GlobalSize", &[g]), 64);
+        assert_eq!(env.call("kernel32", "IsBadHugeReadPtr", &[g, 64]), 0);
+        assert_eq!(env.call("kernel32", "IsBadHugeWritePtr", &[0, 4]), 1);
+        let heap = env.process.process_heap;
+        assert!(env.call("kernel32", "HeapCompact", &[heap, 0]) > 0);
+        assert_eq!(env.call("kernel32", "HeapWalk", &[heap, 0]), 0);
+
+        let k32 = env.cstr("kernel32.dll");
+        let base = env.call("kernel32", "LoadLibraryExA", &[k32, 0, 0]);
+        assert_ne!(base, 0);
+        let wk32 = env.wstr("KERNEL32");
+        assert_eq!(env.call("kernel32", "LoadLibraryExW", &[wk32, 0, 0]), base);
+        let rsrc = env.wstr("NAME");
+        assert_eq!(env.call("kernel32", "FindResourceW", &[base, rsrc, 10]), 0, "pseudo-modules have no resources");
+        assert_eq!(env.call("kernel32", "FreeResource", &[0]), 0);
+    }
+}

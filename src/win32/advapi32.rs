@@ -500,6 +500,27 @@ mod tests {
     }
 
     #[test]
+    fn wide_registry_calls() {
+        let mut env = TestEnv::new();
+        let key = env.alloc(4);
+        let sub = env.cstr("Software\\Narrow");
+        assert_eq!(env.call("advapi32", "RegCreateKeyA", &[0x8000_0001, sub, key]), 0);
+        let wsub = env.wstr("Software\\Wide");
+        assert_eq!(env.call("advapi32", "RegCreateKeyExW", &[0x8000_0001, wsub, 0, 0, 0, 0, 0, key, 0]), 0);
+        let h = env.u32_at(key);
+        let name = env.wstr("Name");
+        let data = env.wstr("\u{e9}t\u{e9}");
+        assert_eq!(env.call("advapi32", "RegSetValueExW", &[h, name, 0, REG_SZ, data, 8]), 0);
+        assert_eq!(env.call("advapi32", "RegOpenKeyExW", &[0x8000_0001, wsub, 0, 0, key]), 0);
+        let size = env.alloc(4);
+        let buf = env.alloc(16);
+        env.mem().write_u32(size, 16).unwrap();
+        let aname = env.cstr("name");
+        assert_eq!(env.call("advapi32", "RegQueryValueExA", &[env.u32_at(key), aname, 0, 0, buf, size]), 0);
+        assert_eq!(env.mem().read_bytes(buf, 4).unwrap(), b"\xe9t\xe9\0");
+    }
+
+    #[test]
     fn user_and_privileges() {
         let mut env = TestEnv::new();
         let buf = env.alloc(32);
