@@ -644,6 +644,15 @@ pub fn pump_events(ctx: &Ctx, events: Vec<HostEvent>) {
                 }
                 HostEvent::Moved { hwnd, x, y } => route(&mut u, *hwnd, HostAction::Moved { hwnd: *hwnd, x: *x, y: *y }),
                 HostEvent::Focus { hwnd, active } => {
+                    // A window the guest already deactivated (activating
+                    // another of its windows) reports its loss late; the
+                    // application keeps the focus.
+                    let top = u.top_level(*hwnd);
+                    let stale = !*active && u.input.active != 0 && u.input.active != top;
+                    if stale {
+                        route(&mut u, *hwnd, HostAction::Focus { hwnd: *hwnd, active: false });
+                        continue;
+                    }
                     u.input.host_focus = *active;
                     if !*active {
                         // Keys held while focus leaves never report their release.

@@ -374,18 +374,25 @@ fn focus_changed(hwnd: u32, active: bool) {
                         None => "no window has it".to_string(),
                     }
                 );
-                report_focus(hwnd, false);
+                // Focus that moved to another of the game's windows stays
+                // with the game: the mouse stays captured.
+                let app_keeps_focus = app.isActive() && other.is_some();
+                report_focus(hwnd, false, app_keeps_focus);
             }
         });
         return;
     }
-    report_focus(hwnd, true);
+    report_focus(hwnd, true, true);
 }
 
-fn report_focus(hwnd: u32, active: bool) {
+fn report_focus(hwnd: u32, active: bool, app_active: bool) {
     if CAPTURED.get() {
-        // Give the cursor back while another application is in front.
-        CGAssociateMouseAndMouseCursorPosition(!active);
+        // Give the cursor back while another application is in front, and
+        // take it again over the game's window when the game comes back.
+        if active {
+            park_cursor_in_key_window();
+        }
+        CGAssociateMouseAndMouseCursorPosition(!app_active);
     }
     push_event(HostEvent::Focus { hwnd, active });
 }
@@ -507,6 +514,18 @@ pub fn sync_window(spec: WindowSpec) {
                 create_window(mtm, &spec, content)
             });
             let resized = w.spec.width != spec.width || w.spec.height != spec.height || created;
+            if spec.fullscreen != w.spec.fullscreen || (created && spec.fullscreen) {
+                let native = display::native_mode();
+                println!(
+                    "xiii-recomp: window {:#x} {}",
+                    spec.hwnd,
+                    if spec.fullscreen {
+                        format!("covers the display ({}x{} points, frameless)", native.width, native.height)
+                    } else {
+                        "left full screen".to_string()
+                    }
+                );
+            }
             // AppKit reports the moves and resizes made here (including the
             // constraint applied when the window is ordered front) through
             // the delegate, synchronously and while the table is borrowed.
@@ -666,7 +685,34 @@ pub fn set_mouse_captured(captured: bool) {
     on_main(move |_| {
         if CAPTURED.get() != captured {
             CAPTURED.set(captured);
+            if captured {
+                park_cursor_in_key_window();
+            }
             CGAssociateMouseAndMouseCursorPosition(!captured);
+            println!("xiii-recomp: mouse {}", if captured { "captured by the game" } else { "released" });
+        }
+    });
+}
+
+/// Puts the real cursor at the centre of the key window. While the cursor
+/// is detached from the mouse it stays where it was, and clicks go to
+/// whatever is under it: it must be over the game's window, not over the
+/// Dock or another application.
+/// Runs later on the main thread: focus changes arrive while the window
+/// table is borrowed.
+fn park_cursor_in_key_window() {
+    DispatchQueue::main().exec_async(|| {
+        if !CAPTURED.get() {
+            return;
+        }
+        let frame = WINDOWS.with_borrow(|windows| windows.values().find(|w| w.window.isKeyWindow()).map(|w| w.window.frame()));
+        if let Some(frame) = frame {
+            // Cocoa frames have their origin at the bottom left of the main
+            // display, Quartz cursor positions at its top left.
+            let screen_h = f64::from(display::native_mode().height);
+            let x = frame.origin.x + frame.size.width / 2.0;
+            let y = screen_h - (frame.origin.y + frame.size.height / 2.0);
+            CGWarpMouseCursorPosition(CGPoint::new(x, y));
         }
     });
 }

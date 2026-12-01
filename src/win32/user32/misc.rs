@@ -28,6 +28,9 @@ pub fn register(t: &mut HostTable) {
     t.add(u, "MessageBoxA", stdcall!(message_box_a));
     t.add(u, "MessageBoxW", stdcall!(message_box_w));
     t.add(u, "MessageBeep", stdcall!(message_beep));
+    t.add(u, "GetLastActivePopup", stdcall!(get_last_active_popup));
+    t.add(u, "GetProcessWindowStation", stdcall!(get_process_window_station));
+    t.add(u, "GetUserObjectInformationA", stdcall!(get_user_object_information_a));
     t.add(u, "ExitWindowsEx", stdcall!(exit_windows_ex));
     t.add(u, "OpenClipboard", stdcall!(open_clipboard));
     t.add(u, "CloseClipboard", stdcall!(close_clipboard));
@@ -176,6 +179,52 @@ fn get_sys_color(_ctx: &mut Ctx, index: u32) -> u32 {
 
 fn get_sys_color_brush(ctx: &mut Ctx, index: u32) -> u32 {
     gdi32::sys_color_brush(ctx, index)
+}
+
+/// The active window when `hwnd` owns it (directly or through its owner
+/// chain), otherwise `hwnd` itself.
+fn get_last_active_popup(ctx: &mut Ctx, hwnd: u32) -> u32 {
+    let u = user(ctx);
+    if u.window(hwnd).is_none() {
+        return 0;
+    }
+    let active = u.input.active;
+    let mut owner = u.window(active).map_or(0, |w| w.owner);
+    while owner != 0 {
+        if owner == hwnd {
+            return active;
+        }
+        owner = u.window(owner).map_or(0, |w| w.owner);
+    }
+    hwnd
+}
+
+/// The interactive window station: a pseudo-handle that only
+/// `GetUserObjectInformation` understands.
+const WINDOW_STATION: u32 = 0x0000_0E00;
+const UOI_FLAGS: u32 = 1;
+const WSF_VISIBLE: u32 = 1;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+fn get_process_window_station(_ctx: &mut Ctx) -> u32 {
+    WINDOW_STATION
+}
+
+/// `UOI_FLAGS` of the window station: visible, so that the C runtime shows
+/// its message boxes as ordinary windows.
+fn get_user_object_information_a(ctx: &mut Ctx, object: u32, index: u32, info: u32, length: u32, needed: u32) -> Result<bool, Fault> {
+    if object != WINDOW_STATION || index != UOI_FLAGS {
+        return Ok(ctx.fail(ERROR_INVALID_PARAMETER, false));
+    }
+    if needed != 0 {
+        ctx.mem().write_u32(needed, 12)?;
+    }
+    if length < 12 || info == 0 {
+        return Ok(ctx.fail(ERROR_INSUFFICIENT_BUFFER, false));
+    }
+    write_u32s(ctx.mem(), info, &[0, 0, WSF_VISIBLE])?;
+    Ok(true)
 }
 
 const SPI_GETWORKAREA: u32 = 0x0030;

@@ -607,6 +607,7 @@ fn host_notifications_resize_activate_and_close() {
     peek(&mut env);
     assert_eq!(env.call("user32", "GetActiveWindow", &[]), a);
     assert!(!take(&log).iter().any(|m| matches!(m.1, WM_ACTIVATE | WM_KILLFOCUS)));
+    assert!(env.process.ui.user.lock().unwrap().input.host_focus, "the application keeps the focus");
     // Losing host focus deactivates the application.
     pump(&mut env, vec![HostEvent::Focus { hwnd: a, active: false }]);
     peek(&mut env);
@@ -880,4 +881,25 @@ fn game_dialog_templates() {
     assert_eq!(env.call("user32", "GetWindowLongA", &[logo, GWL_STYLE as u32]) & 0x1F, 0x0E, "SS_BITMAP");
     // The platform chooser, answered with its default button ("PC").
     assert_eq!(env.call("user32", "DialogBoxParamA", &[exe, 0x67, 0, 0x7300_4000, 0]), 0x4EC);
+}
+
+/// What the C runtime's message box asks before showing a fatal error.
+#[test]
+fn last_active_popup_and_window_station_flags() {
+    let (mut env, _guest, _log) = setup();
+    register_class(&mut env, "Popup", PROC, 0, 0, 0);
+    let main = create(&mut env, "Popup", "main", WS_OVERLAPPEDWINDOW | WS_VISIBLE, (0, 0, 100, 100), 0, 0, 0);
+    assert_eq!(env.call("user32", "GetLastActivePopup", &[main]), main);
+    let popup = create(&mut env, "Popup", "popup", WS_POPUP | WS_VISIBLE, (0, 0, 10, 10), main, 0, 0);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), popup);
+    assert_eq!(env.call("user32", "GetLastActivePopup", &[main]), popup);
+    assert_eq!(env.call("user32", "GetLastActivePopup", &[0x1234]), 0);
+
+    let station = env.call("user32", "GetProcessWindowStation", &[]);
+    assert_ne!(station, 0);
+    let (info, needed) = (env.alloc(12), env.alloc(4));
+    assert_eq!(env.call("user32", "GetUserObjectInformationA", &[station, 1, info, 12, needed]), 1);
+    assert_eq!(env.u32_at(info + 8) & 1, 1, "WSF_VISIBLE");
+    assert_eq!(env.u32_at(needed), 12);
+    assert_eq!(env.call("user32", "GetUserObjectInformationA", &[station, 1, info, 4, needed]), 0);
 }
