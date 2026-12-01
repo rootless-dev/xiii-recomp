@@ -859,6 +859,24 @@ fn render_to_texture_and_back_buffer_lock() {
     bb.unlock(0, 0).unwrap();
 }
 
+/// As in Direct3D 8 (and Wine's tests of it): a viewport must fit in the
+/// current render target, whatever the back buffer size.
+#[test]
+fn viewport_must_fit_the_current_render_target() {
+    let h = Harness::new(8, 6, true);
+    let full = Viewport { x: 0, y: 0, width: 8, height: 6, min_z: 0.0, max_z: 1.0 };
+    assert_eq!(h.dev.set_viewport(full), D3D_OK);
+    assert_eq!(h.dev.set_viewport(Viewport { x: 1, ..full }), D3DERR_INVALIDCALL);
+    let back = h.dev.render_target();
+    let depth = h.dev.depth_stencil();
+    let rt = h.dev.create_image(ImageKind::Texture, 4, 4, 1, USAGE_RENDERTARGET, fmt::A8R8G8B8, POOL_DEFAULT).unwrap();
+    assert_eq!(h.dev.set_render_target(Some(SurfaceRef::whole(rt)), None), D3D_OK);
+    assert_eq!(h.dev.set_viewport(full), D3DERR_INVALIDCALL);
+    assert_eq!(h.dev.viewport().width, 4, "the rejected viewport is not kept");
+    assert_eq!(h.dev.set_render_target(Some(back), depth), D3D_OK);
+    assert_eq!(h.dev.set_viewport(full), D3D_OK);
+}
+
 #[test]
 fn cube_maps_sample_the_face_of_the_direction() {
     let h = Harness::new(1, 1, false);

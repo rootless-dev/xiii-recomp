@@ -560,6 +560,7 @@ impl Device {
         let mut inner = self.inner.lock().unwrap();
         let (w, h) = inner.rt.size();
         if vp.width == 0 || vp.height == 0 || vp.x + vp.width > w || vp.y + vp.height > h {
+            eprintln!("d3d8: SetViewport {vp:?} rejected: render target {w}x{h}, back buffer {}x{}", inner.back_buffer.width, inner.back_buffer.height);
             return D3DERR_INVALIDCALL;
         }
         inner.st.viewport = vp;
