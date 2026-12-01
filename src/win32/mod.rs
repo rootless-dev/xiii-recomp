@@ -59,6 +59,8 @@ pub fn host_table() -> &'static HostTable {
 
 fn register_all(table: &mut HostTable) {
     kernel32::register(table);
+    crate::runtime::seh::register(table);
+    crate::runtime::runner::register(table);
     advapi32::register(table);
     winmm::register(table);
     shlwapi::register(table);
@@ -79,6 +81,9 @@ pub struct ProcessConfig {
     pub args: Vec<String>,
     /// File the registry is loaded from and saved to.
     pub registry_file: Option<PathBuf>,
+    /// Directory that receives the game's file writes, so that the game
+    /// directory stays untouched (see `fs::FileSystem`).
+    pub data_dir: Option<PathBuf>,
     pub env: Vec<(String, String)>,
 }
 
@@ -110,6 +115,7 @@ impl ProcessConfig {
             exe_name: "XIII.exe".into(),
             args: Vec::new(),
             registry_file: None,
+            data_dir: None,
             env,
         }
     }
@@ -140,6 +146,10 @@ impl ProcessConfig {
 /// return sentinel and the parameter) and the guest entry address.
 pub type ThreadStarter = Box<dyn Fn(Arc<Process>, Box<Cpu>, u32) + Send + Sync>;
 
+/// Runs a game DLL's entry point the first time `LoadLibrary` returns it:
+/// receives the calling thread's CPU and the module base.
+pub type ModuleInitializer = Box<dyn Fn(&mut Cpu, u32) + Send + Sync>;
+
 /// Named synchronization objects and the lock that guards every wait.
 #[derive(Default)]
 pub struct SyncNames {
@@ -169,7 +179,10 @@ pub struct Process {
     pub start: Instant,
     pub unhandled_filter: AtomicU32,
     pub error_mode: AtomicU32,
+    /// Modules that called `DisableThreadLibraryCalls`.
+    pub no_thread_calls: Mutex<std::collections::HashSet<u32>>,
     thread_starter: Mutex<Option<ThreadStarter>>,
+    module_initializer: OnceLock<ModuleInitializer>,
     self_ref: Weak<Process>,
 }
 
@@ -199,7 +212,10 @@ impl Process {
             handles.insert(Object::Console(StdStream::Output)),
             handles.insert(Object::Console(StdStream::Error)),
         ];
-        let fs = fs::FileSystem::new(config.game_dir.clone(), &config.guest_root, &config.guest_system_dir());
+        let mut fs = fs::FileSystem::new(config.game_dir.clone(), &config.guest_root, &config.guest_system_dir());
+        if let Some(dir) = &config.data_dir {
+            fs.set_overlay(dir.clone());
+        }
         let registry = regstore::RegistryStore::open(config.registry_file.clone()).context("loading the registry")?;
         let env = config.env.clone();
         Ok(Arc::new_cyclic(|weak| Process {
@@ -223,7 +239,9 @@ impl Process {
             start: Instant::now(),
             unhandled_filter: AtomicU32::new(0),
             error_mode: AtomicU32::new(0),
+            no_thread_calls: Mutex::new(Default::default()),
             thread_starter: Mutex::new(None),
+            module_initializer: OnceLock::new(),
             self_ref: weak.clone(),
         }))
     }
@@ -312,6 +330,18 @@ impl Process {
     /// before a starter exists stay pending.
     pub fn set_thread_starter(&self, starter: ThreadStarter) {
         *self.thread_starter.lock().unwrap() = Some(starter);
+    }
+
+    /// Installs the function that initializes DLLs on first `LoadLibrary`.
+    pub fn set_module_initializer(&self, initializer: ModuleInitializer) {
+        let _ = self.module_initializer.set(initializer);
+    }
+
+    /// Runs the module initializer, if one is installed, for `base`.
+    pub fn initialize_module(&self, cpu: &mut Cpu, base: u32) {
+        if let Some(init) = self.module_initializer.get() {
+            init(cpu, base);
+        }
     }
 
     pub fn has_thread_starter(&self) -> bool {

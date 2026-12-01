@@ -107,10 +107,16 @@ fn load_library(ctx: &mut Ctx, name: u32, enc: Enc) -> Result<u32, Fault> {
     let name = enc.read(ctx.mem(), name)?;
     let file = name.rsplit(['\\', '/']).next().unwrap_or(&name).trim_end_matches('.');
     let found = ctx.process.loader.write().unwrap().host_module(ctx.mem(), file);
-    Ok(found.unwrap_or_else(|| {
-        eprintln!("xiii-recomp: LoadLibrary({name}) failed: no such game module or system DLL");
-        ctx.fail(ERROR_MOD_NOT_FOUND, 0)
-    }))
+    match found {
+        Some(base) => {
+            ctx.process.initialize_module(ctx.cpu, base);
+            Ok(base)
+        }
+        None => {
+            eprintln!("xiii-recomp: LoadLibrary({name}) failed: no such game module or system DLL");
+            Ok(ctx.fail(ERROR_MOD_NOT_FOUND, 0))
+        }
+    }
 }
 
 fn load_library_a(ctx: &mut Ctx, name: u32) -> Result<u32, Fault> {
@@ -156,7 +162,13 @@ fn free_library(ctx: &mut Ctx, handle: u32) -> bool {
 }
 
 fn disable_thread_library_calls(ctx: &mut Ctx, handle: u32) -> bool {
-    module_base(ctx, handle).is_some() || ctx.fail(ERROR_INVALID_HANDLE, false)
+    match module_base(ctx, handle) {
+        Some(base) => {
+            ctx.process.no_thread_calls.lock().unwrap().insert(base);
+            true
+        }
+        None => ctx.fail(ERROR_INVALID_HANDLE, false),
+    }
 }
 
 /// A resource type or name argument: an integer id or a string.

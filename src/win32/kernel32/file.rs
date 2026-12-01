@@ -172,21 +172,29 @@ fn create_file(ctx: &mut Ctx, name: u32, access: u32, disposition: u32, enc: Enc
     if name.starts_with("\\\\") {
         return Ok(ctx.fail(ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE));
     }
+    let read = access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA) != 0;
+    let write = access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    let modifies = write || matches!(disposition, CREATE_NEW | CREATE_ALWAYS | TRUNCATE_EXISTING);
     let (existing, target) = {
         let fs = ctx.process.fs.lock().unwrap();
-        (fs.resolve_existing(&name), fs.resolve_for_create(&name))
+        let existing = fs.resolve_existing(&name);
+        let target = match &existing {
+            Ok(path) if path.is_dir() => Ok(path.clone()),
+            _ if modifies => fs.writable(&name),
+            Ok(path) => Ok(path.clone()),
+            Err(_) => fs.resolve_for_create(&name),
+        };
+        (existing, target)
     };
     let target = match (&existing, target) {
-        (Ok(path), _) => path.clone(),
-        (Err(_), Ok(path)) => path,
+        (_, Ok(path)) => path,
         (Err(code), Err(_)) => return Ok(ctx.fail(*code, INVALID_HANDLE_VALUE)),
+        (Ok(_), Err(code)) => return Ok(ctx.fail(code, INVALID_HANDLE_VALUE)),
     };
     if target.is_dir() {
         return Ok(ctx.fail(ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE));
     }
     let exists = existing.is_ok();
-    let read = access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA) != 0;
-    let write = access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
     let mut options = OpenOptions::new();
     options.read(read || !write).write(write);
     let mut already = false;
@@ -305,7 +313,12 @@ fn write_file(ctx: &mut Ctx, handle: u32, buf: u32, len: u32, written: u32, _ove
         return Ok(true);
     }
     let Some(file) = file_of(ctx, handle) else { return Ok(ctx.fail(ERROR_INVALID_HANDLE, false)) };
-    let result = file.lock().unwrap().file.write_all(&data);
+    let mut file = file.lock().unwrap();
+    if file.guest.to_ascii_lowercase().ends_with(".log") {
+        echo_log(&data);
+    }
+    let result = file.file.write_all(&data);
+    drop(file);
     match result {
         Ok(()) => {
             put_u32(ctx.mem(), written, len)?;
@@ -313,6 +326,21 @@ fn write_file(ctx: &mut Ctx, handle: u32, buf: u32, len: u32, written: u32, _ove
         }
         Err(error) => Ok(ctx.fail(io_error(&error), false)),
     }
+}
+
+/// Mirrors what the game writes to its log files on stdout. UE2 logs are
+/// UTF-16 with a byte order mark; others are taken as ANSI.
+fn echo_log(data: &[u8]) {
+    let wide = data.len() >= 2 && data.len() % 2 == 0 && data.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() * 2 >= data.len() / 2;
+    let text = if wide {
+        let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).filter(|&u| u != 0xFEFF).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        crate::win32::text::ansi_to_string(data)
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.replace("\r\n", "\n").as_bytes());
+    let _ = out.flush();
 }
 
 fn seek(ctx: &mut Ctx, handle: u32, distance: i64, method: u32) -> Option<u64> {
@@ -627,11 +655,17 @@ fn get_file_attributes_ex_a(ctx: &mut Ctx, name: u32, level: u32, out: u32) -> R
 
 fn set_file_attributes(ctx: &mut Ctx, name: u32, attrs: u32, enc: Enc) -> Result<bool, Fault> {
     let name = enc.read(ctx.mem(), name)?;
-    let resolved = ctx.process.fs.lock().unwrap().resolve_existing(&name);
+    let resolved = {
+        let fs = ctx.process.fs.lock().unwrap();
+        fs.resolve_existing(&name).and_then(|p| if p.is_dir() || !fs.is_protected(&p) { Ok(p) } else { fs.writable(&name) })
+    };
     let path = match resolved {
         Ok(path) => path,
         Err(code) => return Ok(ctx.fail(code, false)),
     };
+    if ctx.process.fs.lock().unwrap().is_protected(&path) {
+        return Ok(true);
+    }
     let Ok(meta) = std::fs::metadata(&path) else { return Ok(ctx.fail(ERROR_FILE_NOT_FOUND, false)) };
     let mut permissions = meta.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
@@ -706,7 +740,10 @@ fn get_full_path_name_w(ctx: &mut Ctx, name: u32, size: u32, buf: u32, file_part
 /// Runs `op` on the existing host path named by a guest string argument.
 fn with_existing(ctx: &mut Ctx, name: u32, enc: Enc, op: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<bool, Fault> {
     let name = enc.read(ctx.mem(), name)?;
-    let resolved = ctx.process.fs.lock().unwrap().resolve_existing(&name);
+    let resolved = {
+        let fs = ctx.process.fs.lock().unwrap();
+        fs.resolve_existing(&name).and_then(|p| if fs.is_protected(&p) { Err(ERROR_ACCESS_DENIED) } else { Ok(p) })
+    };
     Ok(match resolved {
         Ok(path) => match op(&path) {
             Ok(()) => true,
@@ -776,7 +813,13 @@ fn transfer(ctx: &mut Ctx, src: u32, dst: u32, enc: Enc, overwrite: bool, copy: 
         Ok(path) => path,
         Err(code) => return Ok(ctx.fail(code, false)),
     };
-    let result = if copy { std::fs::copy(&from, &to).map(|_| ()) } else { std::fs::rename(&from, &to) };
+    // A protected game file is copied: the game directory is not changed.
+    let protected = ctx.process.fs.lock().unwrap().is_protected(&from);
+    let result = if copy || protected {
+        std::fs::copy(&from, &to).map(|_| ())
+    } else {
+        std::fs::rename(&from, &to)
+    };
     Ok(match result {
         Ok(()) => true,
         Err(error) => ctx.fail(io_error(&error), false),

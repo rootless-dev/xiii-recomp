@@ -300,7 +300,8 @@ fn set_last_error(ctx: &mut Ctx, code: u32) {
 fn output_debug_string(ctx: &mut Ctx, s: u32, enc: Enc) -> Result<(), Fault> {
     if s != 0 {
         let text = enc.read(ctx.mem(), s)?;
-        eprintln!("[guest] {}", text.trim_end_matches(['\r', '\n']));
+        // The engine's debug output is its best progress signal: stdout.
+        println!("[debug] {}", text.trim_end_matches(['\r', '\n']));
     }
     Ok(())
 }

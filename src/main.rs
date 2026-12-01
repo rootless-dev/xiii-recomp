@@ -9,6 +9,7 @@ mod lift;
 mod loader;
 mod mem;
 mod pe;
+mod runtime;
 mod win32;
 
 use std::path::Path;
@@ -25,7 +26,16 @@ const USAGE: &str = "usage:
                                              find functions and blocks, report coverage
   xiii-recomp imports <game-dir>             list the system imports the game needs
   xiii-recomp load <game-dir>                map the game modules and show the load map
-  xiii-recomp lift <file>                    lift every function of a DLL and report coverage";
+  xiii-recomp lift <file>                    lift every function of a DLL and report coverage
+  xiii-recomp run <game-dir> [options] [-- <game arguments>]
+                                             recompile the game and run it
+      --trace          log host import calls with arguments and results (stderr)
+      --trace-calls    also log every guest function entry
+      --data <dir>     where the game's file writes go (default:
+                       ~/Library/Application Support/xiii-recomp)
+      --in-place       write into the game directory instead
+      --threads <n>    lifting threads (default: all cores)
+      --verify         run Cranelift's IR verifier on every function";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,8 +67,38 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["load", game] => load_map(Path::new(game)),
         ["lift", file] => lift_survey(Path::new(file)),
+        ["run", game, rest @ ..] => run_game(Path::new(game), rest),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn run_game(game: &Path, args: &[&str]) -> Result<()> {
+    let mut options = runtime::runner::RunOptions::default();
+    let mut data = std::env::var_os("HOME")
+        .map(|home| Path::new(&home).join("Library/Application Support/xiii-recomp"));
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        match arg {
+            "--trace" => options.trace.imports = true,
+            "--trace-calls" => {
+                options.trace.imports = true;
+                options.trace.calls = true;
+            }
+            "--verify" => options.verify = true,
+            "--threads" => options.threads = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.parse()?,
+            "--data" => data = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--in-place" => data = None,
+            "--" => {
+                options.args = iter.map(|s| s.to_string()).collect();
+                break;
+            }
+            other => bail!("unknown option {other}\n{USAGE}"),
+        }
+    }
+    options.data_dir = data;
+    let code = runtime::runner::run(game, &options)?;
+    println!("xiii-recomp: the game's main thread returned {code:#x}");
+    std::process::exit(code)
 }
 
 fn analyze(args: &[&str]) -> Result<()> {

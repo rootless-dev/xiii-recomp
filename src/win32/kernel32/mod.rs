@@ -1,16 +1,8 @@
 //! KERNEL32.
 //!
-//! Structured exception handling (`RaiseException`, `RtlUnwind`) is not
-//! implemented here on purpose. Dispatching an exception means walking the
-//! SEH chain at `fs:[0]` and calling each guest handler with an
-//! `EXCEPTION_RECORD` and `CONTEXT`; C++ `catch` handlers then resume
-//! execution at a continuation address in the middle of a guest function
-//! with a rewritten ESP/EBP, and `RtlUnwind` calls every intermediate
-//! handler before cutting the chain. Both need the recompiled-code runner
-//! to call guest functions from the host and to resume at an arbitrary
-//! guest address, so they stay traps until that interface exists.
-//! `ExitThread` is missing for the same reason: it must unwind the host
-//! frames of the running guest thread.
+//! Structured exception handling (`RaiseException`, `RtlUnwind`) and
+//! `ExitThread` call guest code and leave host frames, so they live with
+//! the code runner in `crate::runtime` (`seh` and `runner`).
 
 use super::abi::Ctx;
 use super::table::HostTable;

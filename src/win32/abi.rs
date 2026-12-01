@@ -225,7 +225,9 @@ macro_rules! impl_handler {
                     at += $arg::SLOTS;
                 )*
                 let result = self(ctx, $($arg),*);
-                result.encode(ctx);
+                if !crate::runtime::is_unwinding(ctx.cpu) {
+                    result.encode(ctx);
+                }
             }
         }
     };
@@ -271,7 +273,14 @@ pub unsafe fn enter<F: Handler<A>, A>(cpu: *mut Cpu, f: F, name: &'static str, s
             .unwrap_or("non-string panic");
         fatal(format_args!("{name} panicked: {message}"));
     }
+    // A guest call made by the implementation left through a non-local
+    // transfer: the CPU belongs to the transfer now.
+    if crate::runtime::is_unwinding(ctx.cpu) {
+        return;
+    }
     let popped = if stdcall { 4 + 4 * F::SLOTS as u32 } else { 4 };
+    ctx.cpu.ret_addr = ctx.mem().read_u32(esp).unwrap_or(0);
+    ctx.cpu.ret_slot = esp;
     ctx.cpu.regs[ESP] = esp.wrapping_add(popped);
 }
 

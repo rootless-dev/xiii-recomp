@@ -1,0 +1,235 @@
+//! Starts the recompiled game: DLL initialization, the executable's entry
+//! point and guest threads, each on a host thread of its own.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+
+use crate::cpu::{Cpu, ESP, GuestFn};
+use crate::import_names::normalize_dll;
+use crate::loader::GAME_MODULES;
+use crate::win32::table::{HostFn, HostTable};
+use crate::win32::trap::fatal;
+use crate::win32::{Process, ProcessConfig, thread};
+
+use super::pipeline::{self, Stats};
+use super::trace::Trace;
+use super::{Runtime, ThreadState, Unwind, Unwinding, begin_unwind, call_guest, fault, thread_state};
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_THREAD_ATTACH: u32 = 2;
+const DLL_THREAD_DETACH: u32 = 3;
+
+/// Host stack of the main guest thread. Lifted frames are larger than the
+/// guest frames they run, and the reservation costs nothing until used.
+const MAIN_STACK: usize = 1 << 30;
+const THREAD_STACK: usize = 256 << 20;
+
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub trace: Trace,
+    pub verify: bool,
+    /// Lift threads; 0 for all cores.
+    pub threads: usize,
+    /// Arguments after the executable on the guest command line.
+    pub args: Vec<String>,
+    /// Directory the game's writes go to, instead of the game directory.
+    pub data_dir: Option<std::path::PathBuf>,
+}
+
+pub fn register(t: &mut HostTable) {
+    t.add("kernel32", "ExitThread", HostFn { func: exit_thread as GuestFn, stack_bytes: Some(4) });
+}
+
+/// `ExitThread(code)`: abandons every frame of the calling guest thread.
+unsafe extern "C" fn exit_thread(cpu: *mut Cpu) {
+    // SAFETY: called by guest code through the import ABI.
+    let cpu = unsafe { &mut *cpu };
+    // SAFETY: CPUs running guest code are attached to their process.
+    let process = unsafe { &*cpu.process.cast::<Process>() };
+    let code = process.mem.read_u32(cpu.regs[ESP] + 4).unwrap_or(0);
+    begin_unwind(cpu, Unwind::Exit { code });
+}
+
+/// Recompiles the game in `game_dir` and runs it. Returns the exit code
+/// when the main thread ends without `ExitProcess`.
+pub fn run(game_dir: &Path, options: &RunOptions) -> Result<i32> {
+    let mut config = ProcessConfig::new(game_dir);
+    config.args = options.args.clone();
+    if let Some(dir) = &options.data_dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        config.data_dir = Some(dir.clone());
+        config.registry_file = Some(dir.join("registry.json"));
+    }
+    let process = Process::new(config)?;
+    process.load_modules(GAME_MODULES)?;
+    let (runtime, stats) = build(&process, options)?;
+    println!("{}", stats.summary());
+    let runtime = Arc::new(runtime);
+    start(&runtime);
+    let main = runtime.clone();
+    let handle = std::thread::Builder::new()
+        .name("guest-main".into())
+        .stack_size(MAIN_STACK)
+        .spawn(move || main_thread(main))
+        .context("starting the main guest thread")?;
+    handle.join().map_err(|_| anyhow!("the main guest thread panicked"))?
+}
+
+/// Lifts the program loaded in `process`.
+pub fn build(process: &Arc<Process>, options: &RunOptions) -> Result<(Runtime, Stats)> {
+    let pipeline_options = pipeline::Options { trace: options.trace, verify: options.verify, threads: options.threads };
+    let (code, stats) = pipeline::build(process, &pipeline_options)?;
+    let runtime = Runtime { process: process.clone(), code, trace: options.trace, initialized: Mutex::new(Vec::new()) };
+    Ok((runtime, stats))
+}
+
+/// Installs fault handling, the thread starter and the DLL initializer.
+pub fn start(runtime: &Arc<Runtime>) {
+    fault::install();
+    let weak: Weak<Runtime> = Arc::downgrade(runtime);
+    let starter = weak.clone();
+    runtime.process.set_thread_starter(Box::new(move |_process, cpu, entry| {
+        let Some(runtime) = starter.upgrade() else { return };
+        let parked = thread::ParkedCpu(cpu);
+        let spawned = std::thread::Builder::new().name("guest".into()).stack_size(THREAD_STACK).spawn(move || {
+            let parked = parked;
+            guest_thread(runtime, parked.0, entry)
+        });
+        if let Err(error) = spawned {
+            fatal(format_args!("cannot start a guest thread: {error}"));
+        }
+    }));
+    runtime.process.set_module_initializer(Box::new(move |cpu, base| {
+        if let Some(runtime) = weak.upgrade() {
+            initialize(&runtime, cpu, base);
+        }
+    }));
+}
+
+/// Runs a DLL's entry point for `DLL_PROCESS_ATTACH`, once. False when it
+/// returned FALSE.
+fn initialize(runtime: &Runtime, cpu: &mut Cpu, base: u32) -> bool {
+    let entry = {
+        let loader = runtime.process.loader.read().unwrap();
+        match loader.module_by_base(base) {
+            Some(m) if m.is_dll && !m.host && m.entry != 0 => m.entry,
+            _ => return true,
+        }
+    };
+    {
+        let mut done = runtime.initialized.lock().unwrap();
+        if done.contains(&base) {
+            return true;
+        }
+        done.push(base);
+    }
+    // SAFETY: the CPU runs guest code on this thread.
+    match unsafe { call_guest(cpu, entry, &[base, DLL_PROCESS_ATTACH, 1]) } {
+        Ok(ok) => ok != 0,
+        Err(Unwinding) => true,
+    }
+}
+
+/// Game DLLs the executable loads statically, dependencies first.
+fn static_init_order(process: &Process) -> Vec<u32> {
+    let loader = process.loader.read().unwrap();
+    let Some(exe) = loader.exe() else { return Vec::new() };
+    let mut reachable = HashSet::new();
+    let mut work = vec![exe.name.clone()];
+    while let Some(name) = work.pop() {
+        let Some(m) = loader.module_by_name(&name) else { continue };
+        if m.host || !reachable.insert(normalize_dll(&m.name)) {
+            continue;
+        }
+        if let Some(image) = &m.image {
+            work.extend(image.imports.iter().map(|i| i.dll.clone()));
+        }
+    }
+    loader
+        .init_order()
+        .into_iter()
+        .filter(|&base| loader.module_by_base(base).is_some_and(|m| reachable.contains(&normalize_dll(&m.name))))
+        .collect()
+}
+
+/// Runs guest code on this host thread with `cpu`.
+pub fn with_thread<R>(runtime: &Arc<Runtime>, cpu: &mut Cpu, body: impl FnOnce(&mut Cpu) -> R) -> R {
+    let id = thread::teb_thread_id(&runtime.process.mem, cpu.fs_base);
+    let mut state = ThreadState::new(runtime.clone(), id);
+    cpu.thread = (&mut *state as *mut ThreadState).cast();
+    fault::enter_thread(cpu);
+    let result = body(cpu);
+    fault::leave_thread();
+    cpu.thread = std::ptr::null_mut();
+    result
+}
+
+/// The exit code of a thread's top-level guest call.
+fn exit_code(cpu: &mut Cpu, result: Result<u32, Unwinding>) -> u32 {
+    match result {
+        Ok(code) => code,
+        // SAFETY: the CPU belongs to this thread.
+        Err(Unwinding) => match unsafe { thread_state(cpu) }.and_then(|t| t.unwind.take()) {
+            Some(Unwind::Exit { code }) => code,
+            other => fatal(format_args!("guest thread ended in an unfinished non-local transfer {other:x?}")),
+        },
+    }
+}
+
+fn main_thread(runtime: Arc<Runtime>) -> Result<i32> {
+    let process = runtime.process.clone();
+    let mut cpu = process.main_thread()?;
+    let order = static_init_order(&process);
+    let entry = process.loader.read().unwrap().exe().map(|m| m.entry).ok_or_else(|| anyhow!("no executable loaded"))?;
+    let code = with_thread(&runtime, &mut cpu, |cpu| -> Result<u32> {
+        for base in order {
+            if !initialize(&runtime, cpu, base) {
+                let name = process.loader.read().unwrap().module_by_base(base).map(|m| m.name.clone());
+                bail!("{} failed to initialize (DllMain returned FALSE)", name.unwrap_or_default());
+            }
+        }
+        // SAFETY: the CPU runs guest code on this thread.
+        let result = unsafe { call_guest(cpu, entry, &[]) };
+        Ok(exit_code(cpu, result))
+    })?;
+    Ok(code as i32)
+}
+
+fn guest_thread(runtime: Arc<Runtime>, mut cpu: Box<Cpu>, entry: u32) {
+    let id = thread::teb_thread_id(&runtime.process.mem, cpu.fs_base);
+    // `new_thread` left a zero return address and the parameter on the
+    // stack, as `CreateThread` does; call the entry like any guest function.
+    let parameter = runtime.process.mem.read_u32(cpu.regs[ESP] + 4).unwrap_or(0);
+    cpu.regs[ESP] += 8;
+    let code = with_thread(&runtime, &mut cpu, |cpu| {
+        notify_threads(&runtime, cpu, DLL_THREAD_ATTACH);
+        // SAFETY: the CPU runs guest code on this thread.
+        let result = unsafe { call_guest(cpu, entry, &[parameter]) };
+        let code = exit_code(cpu, result);
+        notify_threads(&runtime, cpu, DLL_THREAD_DETACH);
+        code
+    });
+    runtime.process.thread_exited(id, code);
+}
+
+/// `DllMain(DLL_THREAD_ATTACH/DETACH)` for every initialized DLL that did
+/// not opt out.
+fn notify_threads(runtime: &Runtime, cpu: &mut Cpu, reason: u32) {
+    let modules = runtime.initialized.lock().unwrap().clone();
+    let skip = runtime.process.no_thread_calls.lock().unwrap().clone();
+    for base in modules {
+        if skip.contains(&base) {
+            continue;
+        }
+        let entry = runtime.process.loader.read().unwrap().module_by_base(base).map_or(0, |m| m.entry);
+        if entry != 0 {
+            // SAFETY: the CPU runs guest code on this thread.
+            if unsafe { call_guest(cpu, entry, &[base, reason, 0]) }.is_err() {
+                let _ = exit_code(cpu, Err(Unwinding));
+            }
+        }
+    }
+}

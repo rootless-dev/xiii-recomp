@@ -15,6 +15,10 @@ pub const ERROR_INVALID_NAME: u32 = 123;
 
 pub struct FileSystem {
     root: PathBuf,
+    /// Directory that receives every write, laid out like the game
+    /// directory; when set, the game directory is never modified. Lookups
+    /// see the overlay first.
+    overlay: Option<PathBuf>,
     guest_root: String,
     cwd: String,
 }
@@ -29,10 +33,56 @@ pub struct DirEntry {
 
 impl FileSystem {
     pub fn new(root: PathBuf, guest_root: &str, cwd: &str) -> Self {
-        let mut fs = FileSystem { root, guest_root: String::new(), cwd: String::new() };
+        let mut fs = FileSystem { root, overlay: None, guest_root: String::new(), cwd: String::new() };
         fs.guest_root = fs.normalize_with("C:\\", guest_root).unwrap_or_else(|_| "C:\\".into());
         fs.cwd = fs.normalize_with("C:\\", cwd).unwrap_or_else(|_| fs.guest_root.clone());
         fs
+    }
+
+    /// Sends every write to `dir` from now on (see [`FileSystem`]).
+    pub fn set_overlay(&mut self, dir: PathBuf) {
+        self.overlay = Some(dir);
+    }
+
+    /// Host directories a guest path below the root is looked up in.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.overlay.iter().cloned().chain(std::iter::once(self.root.clone())).collect()
+    }
+
+    /// Whether `host` lies in the game directory while an overlay protects
+    /// it from changes.
+    pub fn is_protected(&self, host: &Path) -> bool {
+        self.overlay.as_ref().is_some_and(|o| !host.starts_with(o)) && host.starts_with(&self.root)
+    }
+
+    /// The host path to write a guest file to. With an overlay this is the
+    /// file's place in the overlay, where an existing game file is copied
+    /// first so that it can be modified.
+    pub fn writable(&self, path: &str) -> Result<PathBuf, u32> {
+        let target = self.resolve_for_create(path)?;
+        if self.overlay.is_some() && !target.exists() {
+            let full = self.normalize(path)?;
+            if let Some(source) = self.resolve(&full).into_iter().find(|p| p.is_file()) {
+                std::fs::copy(source, &target).map_err(|_| ERROR_PATH_NOT_FOUND)?;
+            }
+        }
+        Ok(target)
+    }
+
+    /// Where a new file goes in the overlay, creating the directories that
+    /// exist in the game directory along the way.
+    fn overlay_target(&self, overlay: &Path, full: &str) -> Result<PathBuf, u32> {
+        let parts = self.below_root(full).ok_or(ERROR_PATH_NOT_FOUND)?;
+        let (name, dirs) = parts.split_last().ok_or(ERROR_PATH_NOT_FOUND)?;
+        if self.parent_dirs(full).is_empty() {
+            return Err(ERROR_PATH_NOT_FOUND);
+        }
+        let mut dir = overlay.to_path_buf();
+        for part in dirs {
+            dir = list_nocase(&dir, part).into_iter().next().unwrap_or_else(|| dir.join(part));
+        }
+        std::fs::create_dir_all(&dir).map_err(|_| ERROR_PATH_NOT_FOUND)?;
+        Ok(list_nocase(&dir, name).into_iter().next().unwrap_or_else(|| dir.join(name)))
     }
 
     pub fn host_root(&self) -> &Path {
@@ -129,7 +179,7 @@ impl FileSystem {
     /// one when directories exist in several spellings).
     pub fn resolve(&self, full: &str) -> Vec<PathBuf> {
         let Some(parts) = self.below_root(full) else { return Vec::new() };
-        let mut current = vec![self.root.clone()];
+        let mut current = self.roots();
         for part in parts {
             let mut next = Vec::new();
             for dir in &current {
@@ -161,6 +211,9 @@ impl FileSystem {
     /// parent directory.
     pub fn resolve_for_create(&self, path: &str) -> Result<PathBuf, u32> {
         let full = self.normalize(path)?;
+        if let Some(overlay) = &self.overlay {
+            return self.overlay_target(overlay, &full);
+        }
         if let Some(found) = self.resolve(&full).into_iter().next() {
             return Ok(found);
         }
@@ -221,7 +274,11 @@ impl FileSystem {
 
     /// The guest path of a host path below the game directory.
     pub fn guest_path_of(&self, host: &Path) -> Option<String> {
-        let rel = host.strip_prefix(&self.root).ok()?;
+        let in_overlay = self.overlay.as_ref().and_then(|o| host.strip_prefix(o).ok());
+        let rel = match in_overlay {
+            Some(rel) => rel,
+            None => host.strip_prefix(&self.root).ok()?,
+        };
         let mut out = self.guest_root.trim_end_matches('\\').to_string();
         for part in rel.components() {
             out.push('\\');
