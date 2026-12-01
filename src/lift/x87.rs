@@ -377,7 +377,17 @@ impl<'a, M: Module> Tr<'a, M> {
         let has_mem = (0..ins.op_count()).any(|n| ins.op_kind(n) == OpKind::Memory);
         let mem_needs_size = !matches!(
             m,
-            X::Fnstsw | X::Fstsw | X::Fnstcw | X::Fstcw | X::Fldcw
+            X::Fnstsw
+                | X::Fstsw
+                | X::Fnstcw
+                | X::Fstcw
+                | X::Fldcw
+                | X::Fnstenv
+                | X::Fstenv
+                | X::Fldenv
+                | X::Fnsave
+                | X::Fsave
+                | X::Frstor
         );
         if self.fpu.is_none() || (has_mem && mem_needs_size && !Self::mem_size_ok(ins)) {
             return false;
@@ -510,6 +520,19 @@ impl<'a, M: Module> Tr<'a, M> {
                 self.set_delta(0);
                 let cw = self.b.ins().iconst(I16, 0x37f);
                 self.cpu_store(cw, OFF_FPU_CONTROL);
+            }
+            X::Fnstenv | X::Fstenv | X::Fldenv | X::Fnsave | X::Fsave | X::Frstor => {
+                let h = match m {
+                    X::Fnstenv | X::Fstenv => helpers::FNSTENV,
+                    X::Fldenv => helpers::FLDENV,
+                    X::Fnsave | X::Fsave => helpers::FNSAVE,
+                    _ => helpers::FRSTOR,
+                };
+                let ea = self.ea(ins);
+                let p = self.host(ea);
+                self.fpu_store();
+                self.call_helper(h, &[self.cpu, p]);
+                self.fpu_load();
             }
             X::Fnclex | X::Fclex => {
                 let sw_v = self.fpu.as_ref().unwrap().sw;

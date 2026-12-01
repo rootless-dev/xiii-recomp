@@ -172,6 +172,30 @@ impl<'a, M: Module> Tr<'a, M> {
         }
     }
 
+    /// Lane mask of an SSE compare predicate. The host backend compares
+    /// vectors only with ordered conditions, so the unordered predicates are
+    /// built from their ordered complements.
+    fn vector_fcmp(&mut self, imm: u64, a: Value, b: Value) -> Value {
+        let (cc, negate) = match imm & 7 {
+            0 => (FloatCC::Equal, false),
+            1 => (FloatCC::LessThan, false),
+            2 => (FloatCC::LessThanOrEqual, false),
+            3 => (FloatCC::Ordered, true),
+            4 => (FloatCC::Equal, true),
+            5 => (FloatCC::LessThan, true),
+            6 => (FloatCC::LessThanOrEqual, true),
+            _ => (FloatCC::Ordered, false),
+        };
+        let v = if cc == FloatCC::Ordered {
+            let x = self.b.ins().fcmp(FloatCC::Equal, a, a);
+            let y = self.b.ins().fcmp(FloatCC::Equal, b, b);
+            self.b.ins().band(x, y)
+        } else {
+            self.b.ins().fcmp(cc, a, b)
+        };
+        if negate { self.b.ins().bnot(v) } else { v }
+    }
+
     /// Rounds by the MXCSR rounding-control field.
     fn round_mxcsr(&mut self, x: Value) -> Value {
         let csr = self.cpu_load(I32, OFF_MXCSR);
@@ -388,7 +412,13 @@ impl<'a, M: Module> Tr<'a, M> {
                 let ty = if m == X::Cmppd { F64X2 } else { F32X4 };
                 let a = self.vget(ins, 0, ty, false);
                 let b = self.vget(ins, 1, ty, false);
-                let v = self.b.ins().fcmp(Self::sse_cmp_cc(ins.immediate(2)), a, b);
+                let v = self.vector_fcmp(ins.immediate(2), a, b);
+                self.vput(ins, 0, v, false);
+            }
+            X::Cvtdq2pd => {
+                let x = self.vget(ins, 1, I32X4, false);
+                let x = self.b.ins().swiden_low(x);
+                let v = self.b.ins().fcvt_from_sint(F64X2, x);
                 self.vput(ins, 0, v, false);
             }
             X::Cmpss | X::Cmpsd => {

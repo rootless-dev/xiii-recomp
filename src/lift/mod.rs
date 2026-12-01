@@ -12,6 +12,7 @@
 mod cfg;
 pub mod helpers;
 mod simd;
+pub mod survey;
 mod translate;
 mod x87;
 
@@ -19,11 +20,12 @@ mod x87;
 mod tests;
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 
 use anyhow::{Context as _, Result, anyhow};
 use cranelift_codegen::Context;
-use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName};
-use cranelift_frontend::FunctionBuilderContext;
+use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, UserFuncName, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
@@ -161,15 +163,62 @@ pub fn lift_into<M: Module>(
 ) -> Result<Lifted> {
     let sig = guest_signature(module);
     let id = module.declare_function(name, Linkage::Export, &sig)?;
+    let (report, code_size) = define_lifted(module, ctx, fctx, id, input, resolver)?;
+    Ok(Lifted { id, report, code_size })
+}
+
+/// Translates `input` and defines it as the body of the declared function
+/// `id`. Returns the report and the size of the machine code.
+pub fn define_lifted<M: Module>(
+    module: &mut M,
+    ctx: &mut Context,
+    fctx: &mut FunctionBuilderContext,
+    id: FuncId,
+    input: &LiftInput,
+    resolver: &dyn Resolver,
+) -> Result<(LiftReport, u32)> {
     module.clear_context(ctx);
     ctx.func.name = UserFuncName::user(0, id.as_u32());
     let report = translate(module, ctx, fctx, input, resolver)?;
     module
         .define_function(id, ctx)
-        .map_err(|e| anyhow!("{name}: {e:?}"))?;
+        .map_err(|e| anyhow!("{:#x}: {e:?}", input.function.entry))?;
     let code_size = ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
     module.clear_context(ctx);
-    Ok(Lifted { id, report, code_size })
+    Ok((report, code_size))
+}
+
+/// Defines `id` as a function that reports guest address `entry` to the
+/// `unimplemented_instruction` helper and returns.
+pub fn define_stub<M: Module>(
+    module: &mut M,
+    ctx: &mut Context,
+    fctx: &mut FunctionBuilderContext,
+    id: FuncId,
+    entry: u32,
+) -> Result<()> {
+    module.clear_context(ctx);
+    ctx.func.signature = guest_signature(module);
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let ptr = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr));
+    sig.params.push(AbiParam::new(types::I32));
+    let helper = module.declare_function(helpers::UNIMPLEMENTED.name, Linkage::Import, &sig)?;
+    let mut b = FunctionBuilder::new(&mut ctx.func, fctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let cpu = b.block_params(block)[0];
+    let f = module.declare_func_in_func(helper, b.func);
+    let eip = b.ins().iconst(types::I32, i64::from(entry as i32));
+    b.ins().call(f, &[cpu, eip]);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(id, ctx).map_err(|e| anyhow!("stub {entry:#x}: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
 }
 
 /// Cranelift flags used for host code.
@@ -205,8 +254,33 @@ impl JitLifter {
     }
 
     /// Translates and compiles one function under `name`.
+    ///
+    /// If translation fails, `name` still gets a body (a call to the
+    /// `unimplemented_instruction` helper with the entry address) so that
+    /// functions referring to it can be finalized, and the error is returned.
     pub fn lift(&mut self, input: &LiftInput, resolver: &dyn Resolver, name: &str) -> Result<Lifted> {
-        lift_into(&mut self.module, &mut self.ctx, &mut self.fctx, input, resolver, name)
+        let sig = guest_signature(&self.module);
+        let id = self.module.declare_function(name, Linkage::Export, &sig)?;
+        let (module, ctx, fctx) = (&mut self.module, &mut self.ctx, &mut self.fctx);
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            define_lifted(module, ctx, fctx, id, input, resolver)
+        }));
+        let error = match outcome {
+            Ok(Ok((report, code_size))) => return Ok(Lifted { id, report, code_size }),
+            Ok(Err(e)) => e,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                anyhow!("{name}: translation panicked: {message}")
+            }
+        };
+        // A failed translation can leave the builder context half used.
+        self.fctx = FunctionBuilderContext::new();
+        define_stub(&mut self.module, &mut self.ctx, &mut self.fctx, id, input.function.entry)?;
+        Err(error)
     }
 
     /// Makes every function lifted so far callable. Symbols referenced but

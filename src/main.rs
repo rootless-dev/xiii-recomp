@@ -14,7 +14,8 @@ const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents
   xiii-recomp extract <discs-dir> <out-dir> [English|French|Spanish]
                                              rebuild the installed game tree
-  xiii-recomp pe <file>                      describe a game executable or DLL";
+  xiii-recomp pe <file>                      describe a game executable or DLL
+  xiii-recomp lift <file>                    lift every function of a DLL and report coverage";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,8 +40,19 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         ["pe", file] => pe_info(Path::new(file)),
+        ["lift", file] => lift_survey(Path::new(file)),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn lift_survey(file: &Path) -> Result<()> {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    let image = pe::Image::parse(name, &std::fs::read(file)?)?;
+    let mut jit = lift::JitLifter::new()?;
+    let survey = lift::survey::lift_module(&mut jit, &image);
+    jit.finalize()?;
+    print!("{name}: {}", survey.summary());
+    Ok(())
 }
 
 fn pe_info(file: &Path) -> Result<()> {

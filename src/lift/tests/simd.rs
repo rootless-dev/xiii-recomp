@@ -179,6 +179,40 @@ fn logic_compare_and_masks() {
 }
 
 #[test]
+fn every_compare_predicate_handles_nan() {
+    let a = [1.0f32, f32::NAN, 2.0, -0.0];
+    let b = [1.0f32, 3.0, f32::NAN, 0.0];
+    let reference = |p: u32, x: f32, y: f32| -> bool {
+        let un = x.is_nan() || y.is_nan();
+        match p {
+            0 => x == y,
+            1 => x < y,
+            2 => x <= y,
+            3 => un,
+            4 => x != y || un,
+            5 => !(x < y),
+            6 => !(x <= y),
+            _ => !un,
+        }
+    };
+    for p in 0..8u32 {
+        let mut m = Machine::new();
+        set_f32(&mut m, 0, a);
+        set_f32(&mut m, 1, b);
+        m.run(|asm| {
+            asm.movaps(xmm2, xmm0)?;
+            asm.cmpps(xmm2, xmm1, p)?;
+            asm.movaps(xmm3, xmm0)?;
+            asm.cmpss(xmm3, xmm1, p)?;
+            asm.ret()
+        });
+        let want: [u32; 4] = std::array::from_fn(|i| if reference(p, a[i], b[i]) { u32::MAX } else { 0 });
+        assert_eq!(u32s(&m, 2), want, "cmpps predicate {p}");
+        assert_eq!(u32s(&m, 3)[0], want[0], "cmpss predicate {p}");
+    }
+}
+
+#[test]
 fn comiss_sets_eflags() {
     let mut m = Machine::new();
     m.run(|a| {
@@ -223,6 +257,7 @@ fn conversions() {
         a.cvtdq2ps(xmm4, xmm3)?;
         a.cvtps2pd(xmm5, xmm0)?;
         a.cvtpd2ps(xmm6, xmm5)?;
+        a.cvtdq2pd(xmm7, xmm3)?;
         a.ldmxcsr(dword_ptr(DATA + 8))?;
         a.cvtss2si(esi, xmm0)?; // round down: -3
         a.stmxcsr(dword_ptr(DATA + 12))?;
@@ -237,6 +272,7 @@ fn conversions() {
     assert_eq!(f32s(&m, 4), [-2.0, 2.0, 3.0, -3.0]);
     assert_eq!(f64s(&m, 5), [-2.5, 2.5]);
     assert_eq!(f32s(&m, 6), [-2.5, 2.5, 0.0, 0.0]);
+    assert_eq!(f64s(&m, 7), [-2.0, 2.0]);
     assert_eq!(m.cpu.regs[ESI] as i32, -3);
     assert_eq!(m.r32(DATA + 12), 0x3f80);
 }

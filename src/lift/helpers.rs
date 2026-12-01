@@ -73,6 +73,15 @@ pub const FPREM_CC: Helper = helper("xiii_fprem_cc", &[Ty::F64, Ty::F64], Some(T
 /// `fn(a, b) -> status bits` of `fprem1`.
 pub const FPREM1_CC: Helper = helper("xiii_fprem1_cc", &[Ty::F64, Ty::F64], Some(Ty::I32));
 
+/// `fn(cpu, host_ptr)`: `fnstenv`, with the x87 state synced into `cpu`.
+pub const FNSTENV: Helper = helper("xiii_fnstenv", &[Ty::Ptr, Ty::Ptr], None);
+/// `fn(cpu, host_ptr)`: `fldenv`; lifted code reloads the x87 state after it.
+pub const FLDENV: Helper = helper("xiii_fldenv", &[Ty::Ptr, Ty::Ptr], None);
+/// `fn(cpu, host_ptr)`: `fnsave` (environment, registers, then `fninit`).
+pub const FNSAVE: Helper = helper("xiii_fnsave", &[Ty::Ptr, Ty::Ptr], None);
+/// `fn(cpu, host_ptr)`: `frstor`.
+pub const FRSTOR: Helper = helper("xiii_frstor", &[Ty::Ptr, Ty::Ptr], None);
+
 /// Every helper lifted code may reference.
 pub const ALL: &[Helper] = &[
     DISPATCH,
@@ -95,6 +104,10 @@ pub const ALL: &[Helper] = &[
     FPREM1,
     FPREM_CC,
     FPREM1_CC,
+    FNSTENV,
+    FLDENV,
+    FNSAVE,
+    FRSTOR,
 ];
 
 /// Default implementations of every helper in [`ALL`], by symbol name.
@@ -120,6 +133,10 @@ pub fn default_symbols() -> Vec<(&'static str, *const u8)> {
         (FPREM1.name, xiii_fprem1 as *const u8),
         (FPREM_CC.name, xiii_fprem_cc as *const u8),
         (FPREM1_CC.name, xiii_fprem1_cc as *const u8),
+        (FNSTENV.name, xiii_fnstenv as *const u8),
+        (FLDENV.name, xiii_fldenv as *const u8),
+        (FNSAVE.name, xiii_fnsave as *const u8),
+        (FRSTOR.name, xiii_frstor as *const u8),
     ]
 }
 
@@ -215,6 +232,93 @@ pub unsafe extern "C" fn xiii_f80_store(ptr: *mut u8, value: f64) {
     let bytes = f64_to_f80(value);
     // SAFETY: guaranteed by the caller.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, 10) };
+}
+
+/// Size of the 32-bit protected-mode x87 environment image.
+const ENV_SIZE: usize = 28;
+/// Size of the `fnsave` image: environment and eight 80-bit registers.
+const SAVE_SIZE: usize = ENV_SIZE + 80;
+
+/// Full x87 tag word: 00 valid, 01 zero, 10 special, 11 empty.
+fn tag_word(cpu: &Cpu) -> u16 {
+    let mut tw = 0u16;
+    for p in 0..8 {
+        let tag = if cpu.fpu_tags & (1 << p) == 0 {
+            3
+        } else {
+            let v = cpu.fpu[p];
+            if v == 0.0 {
+                1
+            } else if !v.is_normal() {
+                2
+            } else {
+                0
+            }
+        };
+        tw |= tag << (2 * p);
+    }
+    tw
+}
+
+fn store_env(cpu: &Cpu, out: &mut [u8]) {
+    out[..ENV_SIZE].fill(0);
+    out[0..2].copy_from_slice(&cpu.fpu_control.to_le_bytes());
+    out[4..6].copy_from_slice(&cpu.fpu_status.to_le_bytes());
+    out[8..10].copy_from_slice(&tag_word(cpu).to_le_bytes());
+}
+
+fn load_env(cpu: &mut Cpu, data: &[u8]) {
+    cpu.fpu_control = u16::from_le_bytes([data[0], data[1]]);
+    cpu.fpu_status = u16::from_le_bytes([data[4], data[5]]);
+    cpu.fpu_top = u32::from(cpu.fpu_status >> 11) & 7;
+    let tw = u16::from_le_bytes([data[8], data[9]]);
+    cpu.fpu_tags = (0..8).filter(|p| (tw >> (2 * p)) & 3 != 3).fold(0, |t, p| t | 1 << p);
+}
+
+/// # Safety
+/// `cpu` must be valid and `ptr` writable for 28 bytes.
+pub unsafe extern "C" fn xiii_fnstenv(cpu: *mut Cpu, ptr: *mut u8) {
+    // SAFETY: guaranteed by the caller.
+    let (cpu, out) = unsafe { (&mut *cpu, std::slice::from_raw_parts_mut(ptr, ENV_SIZE)) };
+    store_env(cpu, out);
+    // fnstenv masks all floating-point exceptions after storing.
+    cpu.fpu_control |= 0x3f;
+}
+
+/// # Safety
+/// `cpu` must be valid and `ptr` readable for 28 bytes.
+pub unsafe extern "C" fn xiii_fldenv(cpu: *mut Cpu, ptr: *const u8) {
+    // SAFETY: guaranteed by the caller.
+    let (cpu, data) = unsafe { (&mut *cpu, std::slice::from_raw_parts(ptr, ENV_SIZE)) };
+    load_env(cpu, data);
+}
+
+/// # Safety
+/// `cpu` must be valid and `ptr` writable for 108 bytes.
+pub unsafe extern "C" fn xiii_fnsave(cpu: *mut Cpu, ptr: *mut u8) {
+    // SAFETY: guaranteed by the caller.
+    let (cpu, out) = unsafe { (&mut *cpu, std::slice::from_raw_parts_mut(ptr, SAVE_SIZE)) };
+    store_env(cpu, out);
+    for i in 0..8 {
+        let p = (cpu.fpu_top as usize + i) & 7;
+        out[ENV_SIZE + 10 * i..ENV_SIZE + 10 * i + 10].copy_from_slice(&f64_to_f80(cpu.fpu[p]));
+    }
+    cpu.fpu_control = 0x037f;
+    cpu.fpu_status = 0;
+    cpu.fpu_top = 0;
+    cpu.fpu_tags = 0;
+}
+
+/// # Safety
+/// `cpu` must be valid and `ptr` readable for 108 bytes.
+pub unsafe extern "C" fn xiii_frstor(cpu: *mut Cpu, ptr: *const u8) {
+    // SAFETY: guaranteed by the caller.
+    let (cpu, data) = unsafe { (&mut *cpu, std::slice::from_raw_parts(ptr, SAVE_SIZE)) };
+    load_env(cpu, data);
+    for i in 0..8 {
+        let p = (cpu.fpu_top as usize + i) & 7;
+        cpu.fpu[p] = f80_to_f64(data[ENV_SIZE + 10 * i..ENV_SIZE + 10 * i + 10].try_into().unwrap());
+    }
 }
 
 /// Converts an 80-bit extended real to the nearest `f64`.

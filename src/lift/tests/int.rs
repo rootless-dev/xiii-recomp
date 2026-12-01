@@ -1001,6 +1001,21 @@ fn enter_and_leave() {
 }
 
 #[test]
+fn xlatb_translates_through_a_table() {
+    let mut m = Machine::new();
+    for i in 0..=255u32 {
+        m.w8(DATA + i, (255 - i) as u8);
+    }
+    m.cpu.regs[EBX] = DATA;
+    m.cpu.regs[EAX] = 0x1234_5603;
+    m.run(|a| {
+        a.xlatb()?;
+        a.ret()
+    });
+    assert_eq!(m.cpu.regs[EAX], 0x1234_56fc);
+}
+
+#[test]
 fn fs_segment_override() {
     let mut m = Machine::new();
     m.cpu.fs_base = DATA + 0x100;

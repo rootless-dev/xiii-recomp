@@ -254,6 +254,10 @@ impl<'a, M: Module> Tr<'a, M> {
     }
 
     fn operands_supported(&self, ins: &Instruction) -> bool {
+        // xlatb's operand is [ebx + al], which `emit` addresses itself.
+        if ins.mnemonic() == Mnemonic::Xlatb {
+            return ins.memory_base() == Register::EBX;
+        }
         for n in 0..ins.op_count() {
             let ok = match ins.op_kind(n) {
                 OpKind::Register => {

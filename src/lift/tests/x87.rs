@@ -413,6 +413,50 @@ fn status_word_top_field_and_fninit() {
 }
 
 #[test]
+fn environment_save_and_restore() {
+    let mut m = Machine::new();
+    m.wf64(X, 2.5);
+    m.run(|a| {
+        a.fld1()?;
+        a.fldz()?;
+        a.fld(qword_ptr(X))?; // st0 = 2.5, st1 = 0, st2 = 1
+        a.fnstenv(ptr(DATA + 0x40))?;
+        a.fnstcw(word_ptr(DATA + 0x80))?; // exceptions now masked
+        a.fldcw(word_ptr(DATA + 0x40))?;
+        a.fnsave(ptr(DATA + 0x300))?;
+        a.fnstsw(ax)?; // after fnsave: fninit state
+        a.mov(ebx, eax)?;
+        a.fld1()?; // disturb the stack
+        a.frstor(ptr(DATA + 0x300))?;
+        a.fstp(qword_ptr(OUT))?;
+        a.fstp(qword_ptr(OUT + 8))?;
+        a.fstp(qword_ptr(OUT + 16))?;
+        a.fldenv(ptr(DATA + 0x40))?; // TOP = 5 and three valid registers again
+        a.fnstsw(ax)?;
+        a.ffree(st0)?;
+        a.ffree(st1)?;
+        a.ffree(st2)?;
+        a.fincstp()?;
+        a.fincstp()?;
+        a.fincstp()?;
+        a.ret()
+    });
+    // Control word, status word (TOP = 5) and tags: 2.5 valid, 0 zero, 1 valid.
+    assert_eq!(m.r16(DATA + 0x40), 0x027f);
+    assert_eq!(m.r16(DATA + 0x44) >> 11 & 7, 5);
+    // Physical registers 7..0: valid, zero, valid, then five empty.
+    assert_eq!(m.r16(DATA + 0x48), 0b00_01_00_11_11_11_11_11);
+    assert_eq!(m.r16(DATA + 0x80), 0x027f | 0x3f);
+    assert_eq!(m.r16(DATA + 0x300), 0x027f);
+    assert_eq!(m.cpu.regs[EBX] & 0xffff, 0);
+    assert_eq!([out(&m, 0), out(&m, 1), out(&m, 2)], [2.5, 0.0, 1.0]);
+    assert_eq!(m.cpu.regs[EAX] >> 11 & 7, 5);
+    assert_eq!(m.cpu.fpu_top, 0);
+    assert_eq!(m.cpu.fpu_tags, 0);
+    assert_eq!(m.cpu.fpu_control, 0x027f);
+}
+
+#[test]
 fn extended_precision_memory_format() {
     let mut m = Machine::new();
     // 1.0 and -3.5 in the 80-bit format.
