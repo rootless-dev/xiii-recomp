@@ -205,13 +205,14 @@ impl<'a, M: Module> Tr<'a, M> {
 
     /// Lane type of an integer SIMD instruction from its mnemonic suffix.
     fn int_lane(m: Mnemonic) -> Type {
+        match m {
+            Mnemonic::Packsswb | Mnemonic::Packuswb => return I16X8,
+            Mnemonic::Packssdw => return I32X4,
+            _ => {}
+        }
         let name = format!("{m:?}");
-        let tail = name.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-        if tail.ends_with("bw") && name.starts_with("Pack") {
-            I16X8
-        } else if name.starts_with("Packssdw") {
-            I32X4
-        } else if tail.ends_with("qdq") || tail.ends_with('q') {
+        let tail = name.as_str();
+        if tail.ends_with("qdq") || tail.ends_with('q') {
             I64X2
         } else if tail.ends_with('d') {
             I32X4
