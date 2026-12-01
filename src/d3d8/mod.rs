@@ -29,6 +29,9 @@ pub mod shadergen;
 pub mod types;
 pub mod vs;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
