@@ -67,6 +67,7 @@ pub fn lift_at(rt: &Runtime, target: u32) -> Result<GuestFn> {
         }
     }
     let name = format!("code@{base:08x}");
+    dump_block(&name, hash, target, &bytes);
     let image = Image::from_memory(&name, base, bytes, target - base);
     let analysis = analysis::analyze(&image).with_context(|| format!("analyzing {name}"))?;
     let entries = lift_functions(rt, &image, &analysis, &known)?;
@@ -207,6 +208,21 @@ fn lift_functions(rt: &Runtime, image: &Image, analysis: &analysis::Analysis, kn
         bail!("too many blocks of run-time code");
     }
     Ok(entries)
+}
+
+/// Environment variable naming a directory to save every block lifted at
+/// run time into (diagnostic aid: the bytes as they were when lifted).
+const DUMP_DIR_VAR: &str = "XIII_RECOMP_DUMP_CODE";
+
+/// Saves the block as `<name>-<hash>.bin` under the dump directory, if one
+/// is set, and says where.
+fn dump_block(name: &str, hash: u64, target: u32, bytes: &[u8]) {
+    let Some(dir) = std::env::var_os(DUMP_DIR_VAR) else { return };
+    let path = std::path::Path::new(&dir).join(format!("{name}-{hash:016x}.bin"));
+    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, bytes)) {
+        Ok(()) => eprintln!("xiii-recomp: saved {name} (entry {target:#010x}, {:#x} bytes) to {}", bytes.len(), path.display()),
+        Err(error) => eprintln!("xiii-recomp: saving {name} to {}: {error}", path.display()),
+    }
 }
 
 /// 64-bit FNV-1a.
