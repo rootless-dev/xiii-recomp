@@ -36,6 +36,7 @@ mod ole32;
 mod shell;
 mod shlwapi;
 mod winmm;
+pub mod winsock;
 
 #[cfg(test)]
 pub mod testing;
@@ -82,6 +83,7 @@ fn register_all(table: &mut HostTable) {
     dinput8::register(table);
     shell::register(table);
     mmtimer::register(table);
+    winsock::register(table);
     #[cfg(test)]
     ui_com::tests::register(table);
 }
@@ -225,6 +227,9 @@ pub struct Process {
     pub no_thread_calls: Mutex<std::collections::HashSet<u32>>,
     /// The virtual CD-ROM drive, when a disc image is configured.
     pub cdrom: Option<CdDrive>,
+    /// The global atom table.
+    pub atoms: Mutex<kernel32::AtomTable>,
+    pub winsock: Mutex<winsock::Winsock>,
     thread_starter: Mutex<Option<ThreadStarter>>,
     module_initializer: OnceLock<ModuleInitializer>,
     self_ref: Weak<Process>,
@@ -296,6 +301,8 @@ impl Process {
             com: com::ComTable::default(),
             no_thread_calls: Mutex::new(Default::default()),
             cdrom,
+            atoms: Mutex::default(),
+            winsock: Mutex::default(),
             thread_starter: Mutex::new(None),
             module_initializer: OnceLock::new(),
             self_ref: weak.clone(),

@@ -9,6 +9,7 @@ use super::table::HostTable;
 use super::text;
 use crate::mem::{Fault, GuestMemory};
 
+mod atom;
 mod file;
 mod locale;
 mod memory;
@@ -18,6 +19,7 @@ mod sync;
 mod threads;
 mod time;
 
+pub use atom::AtomTable;
 pub use time::{now_file_time, tick_count};
 
 pub const ERROR_SUCCESS: u32 = 0;
@@ -51,6 +53,7 @@ pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 pub const ERROR_TOO_MANY_POSTS: u32 = 298;
 
 pub fn register(t: &mut HostTable) {
+    atom::register(t);
     memory::register(t);
     module::register(t);
     process::register(t);
