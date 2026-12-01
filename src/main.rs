@@ -78,8 +78,10 @@ const USAGE: &str = "usage:
       --exit-after <s> end the process after this many seconds
       --input <s>:<action>,<action>...
                        at <s> seconds, press keys (down, return, escape, a,
-                       f1...) or click (click@x;y, client coordinates) in
-                       the focused window; repeatable
+                       f1...; w~2 holds w for 2 s), click (click@x;y or
+                       rclick@x;y, client coordinates; the pointer moves
+                       there) or move the mouse (move@dx;dy, points) in
+                       the focused window; repeatable, steps may overlap
       --no-sound       give the game the engine's -nosound switch: no audio
                        subsystem, no output device (--sound, the default,
                        undoes it); XIII_AUDIO=null keeps the audio
