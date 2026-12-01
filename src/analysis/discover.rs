@@ -56,6 +56,8 @@ pub(super) struct Engine<'a> {
     pub noreturn: HashSet<u32>,
     /// Per-RVA claim state (`FREE`, `START`, `BODY`, `TABLE`).
     pub kind: Vec<u8>,
+    /// Loader structures named by the data directories.
+    pub data_ranges: Vec<(u32, u32)>,
     pub insns: BTreeMap<u32, Insn>,
     pub entries: BTreeMap<u32, Seed>,
     pub tables: Vec<JumpTable>,
@@ -72,6 +74,10 @@ struct Txn {
     insns: Vec<u32>,
     marked: Vec<(u32, u32)>,
     tables_before: usize,
+    /// Earlier tables shortened by this transaction, with their old targets.
+    truncated: Vec<(usize, Vec<u32>)>,
+    /// Targets removed from this transaction's tables by a later-found guard.
+    dropped_targets: Vec<u32>,
     calls: Vec<u32>,
     errors: Vec<(u32, &'static str)>,
 }
@@ -82,7 +88,8 @@ impl<'a> Engine<'a> {
         relocs.sort_unstable();
         relocs.dedup();
         let mut kind = vec![FREE; image.data.len()];
-        for (start, end) in header_data(image) {
+        let data_ranges = header_data(image);
+        for &(start, end) in &data_ranges {
             if let Some(bytes) = kind.get_mut(start as usize..end as usize) {
                 bytes.fill(TABLE);
             }
@@ -95,6 +102,7 @@ impl<'a> Engine<'a> {
             noreturn_imports,
             noreturn,
             kind,
+            data_ranges,
             insns: BTreeMap::new(),
             entries: BTreeMap::new(),
             tables: Vec::new(),
@@ -205,6 +213,10 @@ impl<'a> Engine<'a> {
         for &call in &txn.calls {
             self.queue.push((call, EntryKind::CallTarget));
         }
+        for &target in &txn.dropped_targets {
+            self.address_taken.insert(target);
+            self.queue.push((target, EntryKind::CodePointer));
+        }
         true
     }
 
@@ -216,6 +228,11 @@ impl<'a> Engine<'a> {
         }
         for (start, end) in txn.marked {
             self.kind[start as usize..end as usize].fill(FREE);
+        }
+        for (index, targets) in txn.truncated.into_iter().rev() {
+            if index < txn.tables_before {
+                self.tables[index].targets = targets;
+            }
         }
         self.tables.truncate(txn.tables_before);
     }
@@ -232,6 +249,11 @@ impl<'a> Engine<'a> {
             if let Err(reason) = self.visit(at, strict, &mut txn, &mut work) {
                 txn.errors.push((at, reason));
             }
+        }
+        // Entries cut from a table remain address-taken code.
+        for index in txn.tables_before..self.tables.len() {
+            let dropped = jumptable::refine(self, index);
+            txn.dropped_targets.extend(dropped);
         }
         txn
     }
@@ -323,6 +345,15 @@ impl<'a> Engine<'a> {
                 return Err("jump table overlaps code");
             }
         }
+        for index in 0..self.tables.len() {
+            let known = self.tables[index].entries();
+            if known.start < entries.start && entries.start < known.end {
+                let targets = self.tables[index].targets.clone();
+                self.tables[index].targets.truncate(((entries.start - known.start) / 4) as usize);
+                self.diag.truncated_tables.push(self.tables[index].site);
+                txn.truncated.push((index, targets));
+            }
+        }
         for (start, end) in ranges {
             // A table shared by two dispatch sites is already marked.
             if self.kind[start as usize..end as usize].iter().all(|&k| k == FREE) {
@@ -342,6 +373,21 @@ impl<'a> Engine<'a> {
             insn.flow = Flow::Table(index);
         }
         Ok(())
+    }
+
+    /// Whether `rva` belongs to a known table or loader structure. A table
+    /// that `from` (the start of a table being recovered) lies strictly
+    /// inside is considered to end at `from`: tables bounded only by their
+    /// relocations run on into the next table of the same function.
+    pub fn is_claimed_data(&self, rva: u32, from: u32) -> bool {
+        let inside = |start: u32, end: u32| start <= rva && rva < end;
+        self.data_ranges.iter().any(|&(start, end)| inside(start, end))
+            || self.tables.iter().any(|table| {
+                let entries = table.entries();
+                let end = if entries.start < from && from < entries.end { from } else { entries.end };
+                inside(entries.start, end)
+                    || table.index_table.is_some_and(|index| inside(index, index + table.indices.len() as u32))
+            })
     }
 
     /// Whether `target` is a `jmp dword ptr [iat_slot]` thunk to an import

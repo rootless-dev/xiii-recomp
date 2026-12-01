@@ -22,12 +22,13 @@ use iced_x86::{Mnemonic, OpKind, Register};
 
 use super::JumpTable;
 use super::decode::Flow;
-use super::discover::{BODY, Engine, START, TABLE};
+use super::discover::{BODY, Engine, START};
 
 /// Largest switch the recovery accepts.
 const MAX_ENTRIES: u32 = 4096;
-/// Instructions examined before the dispatch `jmp`.
-const LOOKBACK: usize = 16;
+/// Instructions examined before the dispatch `jmp`. x87 code is often
+/// scheduled between the guarding `cmp` and its branch.
+const LOOKBACK: usize = 48;
 
 /// Recovers the table dispatched by the indirect `jmp` at `site`.
 ///
@@ -103,7 +104,29 @@ pub(super) fn recover(engine: &mut Engine, site: u32) -> Result<Option<JumpTable
         let value = engine.image.u32(table + 4 * key).map_err(|_| "jump table outside the image")?;
         targets.push(value.wrapping_sub(base));
     }
-    Ok(Some(JumpTable { site, table, first_key, targets, index_table, indices }))
+    let guarded = dispatch.bound.is_some();
+    Ok(Some(JumpTable { site, table, first_key, targets, index_table, indices, guarded }))
+}
+
+/// Retries the guard search for a table that was bounded only by its
+/// relocations, once the rest of its function has been decoded (the guard
+/// often sits in a block that is decoded after the dispatch). Returns the
+/// targets dropped from the table.
+pub(super) fn refine(engine: &mut Engine, index: usize) -> Vec<u32> {
+    let table = &engine.tables[index];
+    if table.guarded || table.index_table.is_some() {
+        return Vec::new();
+    }
+    let ins = &engine.insns[&table.site].ins;
+    let dispatch = Dispatch::find(engine, table.site, ins.memory_index().full_register32());
+    let table = &mut engine.tables[index];
+    let Some(bound) = dispatch.bound.filter(|_| dispatch.index_table.is_none()) else { return Vec::new() };
+    let keep = bound.saturating_sub(table.first_key) as usize;
+    table.guarded = true;
+    if keep >= table.targets.len() {
+        return Vec::new();
+    }
+    table.targets.split_off(keep)
 }
 
 /// Length of a byte index table whose entries must all be below `limit`,
@@ -112,7 +135,8 @@ fn index_run(engine: &Engine, start: u32, limit: u32) -> u32 {
     let mut len = 0;
     while len < 256 {
         let at = start + len;
-        let free = engine.kind.get(at as usize).is_some_and(|&k| k != START && k != BODY && k != TABLE);
+        let free =
+            engine.kind.get(at as usize).is_some_and(|&k| k != START && k != BODY) && !engine.is_claimed_data(at, start);
         let relocated = (at.saturating_sub(3)..=at).any(|slot| engine.has_reloc(slot));
         let value = engine.image.data.get(at as usize).copied().unwrap_or(u8::MAX);
         if !free || relocated || u32::from(value) >= limit {
@@ -136,13 +160,29 @@ fn relocated_run(engine: &Engine, table: u32) -> u32 {
         let claimed = engine
             .kind
             .get(slot as usize..slot as usize + 4)
-            .is_none_or(|bytes| bytes.iter().any(|&k| k == START || k == BODY || k == TABLE));
+            .is_none_or(|bytes| bytes.iter().any(|&k| k == START || k == BODY))
+            || engine.is_claimed_data(slot, table);
         let target = engine.image.u32(slot).unwrap_or(0).wrapping_sub(base);
         if claimed || !engine.map.contains(target) {
             return count;
         }
         count += 1;
     }
+}
+
+/// The only decoded instruction that jumps or branches to `target`, if
+/// exactly one does and nothing falls into it.
+fn single_predecessor<'e>(engine: &'e Engine, target: u32) -> Option<(u32, &'e super::discover::Insn)> {
+    let mut found = None;
+    for (&at, insn) in &engine.insns {
+        if matches!(insn.flow, Flow::Jump(t) | Flow::Branch(t) if t == target) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((at, insn));
+        }
+    }
+    found
 }
 
 /// Base, index, scale and displacement of a memory operand.
@@ -167,30 +207,45 @@ impl Dispatch {
         let base = engine.image.base;
         let mut keys = vec![index];
         let mut found = Dispatch::default();
-        let mut guard: Option<Mnemonic> = None;
+        // Whether the guarding branch admits the compared limit itself
+        // (`ja default` falling through, `jbe dispatch`) or not (`jae`, `jb`).
+        let mut inclusive: Option<bool> = None;
         // Memory operand the key was loaded from, when it was.
         let mut key_slot: Option<MemorySlot> = None;
         let mut cursor = site;
         for _ in 0..LOOKBACK {
-            let Some((&at, prev)) = engine.insns.range(..cursor).next_back() else { break };
-            if at + prev.len() != cursor || !matches!(prev.flow, Flow::Next | Flow::Branch(_)) {
-                break;
-            }
+            let (at, prev) = match engine.insns.range(..cursor).next_back() {
+                Some((&at, prev)) if at + prev.len() == cursor && matches!(prev.flow, Flow::Next | Flow::Branch(_)) => {
+                    (at, prev)
+                }
+                Some((&at, prev)) if at + prev.len() == cursor && prev.flow.falls_through() => break,
+                // `cursor` is only reached by a jump: continue from its
+                // single predecessor, which is the guard when conditional.
+                _ => match single_predecessor(engine, cursor) {
+                    Some((at, prev)) => {
+                        if let Flow::Branch(_) = prev.flow {
+                            inclusive.get_or_insert(!matches!(prev.ins.mnemonic(), Mnemonic::Jb));
+                        }
+                        cursor = at;
+                        continue;
+                    }
+                    None => break,
+                },
+            };
             cursor = at;
             let p = &prev.ins;
             if matches!(prev.flow, Flow::Branch(_)) {
-                guard.get_or_insert(p.mnemonic());
+                inclusive.get_or_insert(!matches!(p.mnemonic(), Mnemonic::Jae));
                 continue;
             }
+            let bound = |limit: u32| if inclusive.unwrap_or(true) { limit.saturating_add(1) } else { limit };
             // `cmp dword ptr [slot], N` where the key was loaded from `slot`.
             if p.mnemonic() == Mnemonic::Cmp
                 && p.op0_kind() == OpKind::Memory
                 && key_slot.is_some_and(|slot| slot == memory_slot(p))
                 && matches!(p.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)
             {
-                let limit = p.immediate(1) as u32;
-                let inclusive = !matches!(guard, Some(Mnemonic::Jae));
-                found.bound = Some(if inclusive { limit.saturating_add(1) } else { limit });
+                found.bound = Some(bound(p.immediate(1) as u32));
                 break;
             }
             let names_key =
@@ -204,10 +259,7 @@ impl Dispatch {
                 .map(|_| p.immediate(1) as u32);
             match (p.mnemonic(), immediate) {
                 (Mnemonic::Cmp, Some(limit)) => {
-                    // `jae` excludes the limit itself; `ja` and anything else
-                    // admit it.
-                    let inclusive = !matches!(guard, Some(Mnemonic::Jae));
-                    found.bound = Some(if inclusive { limit.saturating_add(1) } else { limit });
+                    found.bound = Some(bound(limit));
                     break;
                 }
                 (Mnemonic::And, Some(mask)) => {
@@ -223,7 +275,7 @@ impl Dispatch {
                 {
                     found.index_table = Some(p.memory_displacement32().wrapping_sub(base));
                     keys = vec![p.memory_base().full_register32()];
-                    guard = None;
+                    inclusive = None;
                 }
                 (Mnemonic::Mov, None) if p.op1_kind() == OpKind::Register => {
                     keys.push(p.op1_register().full_register32());

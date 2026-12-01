@@ -92,6 +92,10 @@ pub struct JumpTable {
     pub index_table: Option<u32>,
     /// Contents of the byte table (empty when there is none).
     pub indices: Vec<u8>,
+    /// Whether the key range came from a guarding `cmp`/`and` rather than
+    /// only from the run of relocated entries (which may include entries the
+    /// code can never select).
+    pub guarded: bool,
 }
 
 impl JumpTable {
@@ -186,6 +190,9 @@ pub struct Diagnostics {
     /// Sites of jump tables where the compare bound exceeds the run of
     /// relocated entries (the shorter run is used).
     pub table_bound_mismatches: Vec<u32>,
+    /// Sites of tables bounded by their relocation run that were shortened
+    /// because another switch's table starts inside them.
+    pub truncated_tables: Vec<u32>,
     /// `call $+5` sequences (push of the instruction pointer).
     pub call_next: usize,
     /// Privileged instructions and `int n` inside certain functions, kept as

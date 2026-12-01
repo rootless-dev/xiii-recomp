@@ -222,7 +222,12 @@ pub(super) fn finish(engine: &Engine, graph: &Graph, passes: usize) -> Analysis 
     let mut diagnostics = engine.diag.clone();
     diagnostics.passes = passes;
     diagnostics.dangling = graph.dangling(engine);
-    for sites in [&mut diagnostics.unbounded_tables, &mut diagnostics.table_bound_mismatches, &mut diagnostics.faulting] {
+    for sites in [
+        &mut diagnostics.unbounded_tables,
+        &mut diagnostics.table_bound_mismatches,
+        &mut diagnostics.truncated_tables,
+        &mut diagnostics.faulting,
+    ] {
         sites.retain(|site| graph.code.contains(site));
         sites.sort_unstable();
         sites.dedup();
@@ -431,12 +436,14 @@ pub fn format_summary(image: &Image, analysis: &Analysis, unexplained_limit: usi
     let _ = writeln!(out, "{} (base {:#x})", image.name, image.base);
     let _ = writeln!(
         out,
-        "  functions {}  blocks {}  instructions {}  no-return {}  jump tables {}",
+        "  functions {}  blocks {}  instructions {}  no-return {}  jump tables {} ({} guarded, {} with index table)",
         analysis.functions.len(),
         blocks,
         analysis.instructions,
         analysis.noreturn.len(),
-        analysis.jump_tables.len()
+        analysis.jump_tables.len(),
+        analysis.jump_tables.iter().filter(|t| t.guarded).count(),
+        analysis.jump_tables.iter().filter(|t| t.index_table.is_some()).count(),
     );
     let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k:?} {n}")).collect();
     let _ = writeln!(out, "  entries by origin: {}", kinds.join(", "));
@@ -485,12 +492,13 @@ pub fn format_summary(image: &Image, analysis: &Analysis, unexplained_limit: usi
     let d = &analysis.diagnostics;
     let _ = writeln!(
         out,
-        "  passes {}  rejected candidates {}  misaligned pointers {}  unbounded tables {}  table bound mismatches {}  call $+5 {}  faulting {}  dangling {}  decode issues {}",
+        "  passes {}  rejected candidates {}  misaligned pointers {}  unbounded tables {}  table bound mismatches {}  truncated tables {}  call $+5 {}  faulting {}  dangling {}  decode issues {}",
         d.passes,
         d.rejected_candidates,
         d.misaligned_pointers,
         d.unbounded_tables.len(),
         d.table_bound_mismatches.len(),
+        d.truncated_tables.len(),
         d.call_next,
         d.faulting.len(),
         d.dangling.len(),

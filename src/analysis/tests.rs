@@ -165,6 +165,31 @@ fn jump_table_bound_through_a_jae_guard() {
 }
 
 #[test]
+fn jump_table_guard_in_a_predecessor_block() {
+    // 0x00: cmp eax, 2; ja 0x30; jmp 0x10
+    // 0x10: jmp [eax*4 + table] (only reached by the jmp at 0x05)
+    // Five relocated entries follow; the guard admits three.
+    let head = [0x83, 0xf8, 0x02, 0x77, 0x2b, 0xeb, 0x09];
+    let dispatch = [&[0xff, 0x24, 0x85][..], &va(TEXT + 0x40)].concat();
+    let mut table = Vec::new();
+    for case in 0..5u32 {
+        table.extend_from_slice(&va(TEXT + 0x20 + case));
+    }
+    let bytes = text(&[(0x00, &head), (0x10, &dispatch), (0x20, &[0xc3; 5]), (0x30, &[0xc3]), (0x40, &table)]);
+    let mut image = ImageBuilder::new(&bytes).reloc(TEXT + 0x13);
+    for i in 0..5u32 {
+        image = image.reloc(TEXT + 0x40 + 4 * i);
+    }
+    let analysis = analyze(&image.build()).unwrap();
+    let table = &analysis.jump_tables[0];
+    assert!(table.guarded);
+    assert_eq!(table.targets, vec![TEXT + 0x20, TEXT + 0x21, TEXT + 0x22]);
+    // The two entries the guard excludes stay address-taken code.
+    assert_eq!(analysis.entry_kinds.get(&(TEXT + 0x23)), Some(&EntryKind::CodePointer));
+    assert!(analysis.diagnostics.dangling.is_empty());
+}
+
+#[test]
 fn two_level_jump_table() {
     // cmp eax, 3; ja 0x20; movzx eax, byte ptr [eax + bytes]; jmp [eax*4 + table]
     let mut dispatch = vec![0x83, 0xf8, 0x03, 0x77, 0x1b, 0x0f, 0xb6, 0x80];
