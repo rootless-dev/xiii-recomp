@@ -350,6 +350,22 @@ fn window_changed(hwnd: u32, resized: bool) {
 }
 
 fn focus_changed(hwnd: u32, active: bool) {
+    if !active {
+        // AppKit resigns and restores the key window around style changes
+        // and when another window is ordered out; only a loss that lasts
+        // past the current event is reported.
+        DispatchQueue::main().exec_async(move || {
+            let key = WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| w.window.isKeyWindow()));
+            if key == Some(false) {
+                report_focus(hwnd, false);
+            }
+        });
+        return;
+    }
+    report_focus(hwnd, true);
+}
+
+fn report_focus(hwnd: u32, active: bool) {
     if CAPTURED.get() {
         // Give the cursor back while another application is in front.
         CGAssociateMouseAndMouseCursorPosition(!active);
@@ -478,6 +494,10 @@ pub fn sync_window(spec: WindowSpec) {
             // constraint applied when the window is ordered front) through
             // the delegate, synchronously and while the table is borrowed.
             SUPPRESS.set(true);
+            // A style change (a borderless window for full screen) makes
+            // AppKit resign the key window; the window stays key for the
+            // guest, so it is made key again below.
+            let was_key = w.window.isKeyWindow();
             w.window.setStyleMask(style_mask(&spec));
             w.window.setTitle(&NSString::from_str(&spec.title));
             let frame = w.window.frameRectForContentRect(content);
@@ -494,6 +514,8 @@ pub fn sync_window(spec: WindowSpec) {
                 if !w.window.isVisible() {
                     w.window.makeKeyAndOrderFront(None);
                     created = true;
+                } else if was_key && !w.window.isKeyWindow() {
+                    w.window.makeKeyWindow();
                 }
             } else {
                 w.window.orderOut(None);
