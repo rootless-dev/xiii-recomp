@@ -322,10 +322,6 @@ impl Voice {
         f(state, &self.shared)
     }
 
-    pub fn format(&self) -> PcmFormat {
-        self.with(|s, _| s.format)
-    }
-
     /// Starts playing (or changes the looping mode of a playing voice).
     pub fn play(&self, looping: bool) {
         self.with(|s, shared| {
@@ -407,10 +403,6 @@ impl Voice {
     /// Playback rate in source frames per second.
     pub fn set_frequency(&self, freq: u32) {
         self.with(|s, _| s.freq = freq.max(1))
-    }
-
-    pub fn frequency(&self) -> u32 {
-        self.with(|s, _| s.freq)
     }
 
     /// Playback events so far (natural ends, finished blocks).

@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::mixer::Status;
 use super::*;
 
 pub fn sine_i16(rate: u32, freq: f64, frames: usize, amplitude: f64, channels: u16) -> Vec<u8> {

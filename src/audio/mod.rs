@@ -15,10 +15,12 @@ pub mod output;
 pub mod resample;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 pub use format::{PcmFormat, SampleKind};
-pub use mixer::{Mixer, Renderer, Status, Voice};
+#[cfg(test)]
+pub use mixer::Renderer;
+pub use mixer::{Mixer, Voice};
 
 /// A mixer and the output consuming it.
 pub struct Engine {
@@ -51,6 +53,7 @@ impl Engine {
 
     /// A mixer without an output: the caller renders by hand, and cursors
     /// move by whole rendered pieces.
+    #[cfg(test)]
     pub fn manual(rate: u32) -> (Engine, Renderer) {
         let (mixer, renderer) = Mixer::new(rate, false);
         (Engine { mixer, output: output::Output::none("manual") }, renderer)

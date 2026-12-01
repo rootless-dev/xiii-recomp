@@ -39,6 +39,7 @@ impl PcmFormat {
         PcmFormat { rate, channels, kind }
     }
 
+    #[cfg(test)]
     pub fn pcm16(rate: u32, channels: u16) -> Self {
         Self::new(rate, channels, SampleKind::I16)
     }

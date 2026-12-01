@@ -28,9 +28,24 @@ pub fn ordinal_name(dll: &str, ordinal: u16) -> Option<&'static str> {
             .iter()
             .find(|(o, _)| *o == ordinal)
             .map(|(_, name)| *name),
+        "dsound" => DSOUND_ORDINALS.iter().find(|(o, _)| *o == ordinal).map(|(_, name)| *name),
         _ => None,
     }
 }
+
+/// DSOUND exports by ordinal (HXAudio imports `DirectSoundCreate8` as #11).
+const DSOUND_ORDINALS: &[(u16, &str)] = &[
+    (1, "DirectSoundCreate"),
+    (2, "DirectSoundEnumerateA"),
+    (3, "DirectSoundEnumerateW"),
+    (6, "DirectSoundCaptureCreate"),
+    (7, "DirectSoundCaptureEnumerateA"),
+    (8, "DirectSoundCaptureEnumerateW"),
+    (9, "GetDeviceID"),
+    (10, "DirectSoundFullDuplexCreate"),
+    (11, "DirectSoundCreate8"),
+    (12, "DirectSoundCaptureCreate8"),
+];
 
 /// Winsock 1.1 ordinals, shared by WSOCK32 and WS2_32.
 const WINSOCK_ORDINALS: &[(u16, &str)] = &[

@@ -24,6 +24,7 @@ impl Output {
     }
 
     /// An output that does nothing (the caller drives the renderer).
+    #[cfg(test)]
     pub fn none(description: &str) -> Output {
         Output { stop: Arc::new(AtomicBool::new(true)), thread: None, description: description.to_string() }
     }

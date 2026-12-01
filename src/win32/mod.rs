@@ -37,6 +37,7 @@ mod shell;
 mod shlwapi;
 mod winmm;
 
+pub mod dsound;
 pub mod sound;
 mod waveout;
 
@@ -77,6 +78,7 @@ fn register_all(table: &mut HostTable) {
     advapi32::register(table);
     winmm::register(table);
     waveout::register(table);
+    dsound::register(table);
     shlwapi::register(table);
     ole32::register(table);
     com::register(table);
