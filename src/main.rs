@@ -1,5 +1,6 @@
 mod analysis;
 mod cpu;
+mod d3d8;
 mod disc;
 mod extract;
 mod import_names;

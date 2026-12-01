@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 pub mod abi;
+pub mod com;
 pub mod fs;
 pub mod handles;
 pub mod heap;
@@ -63,6 +64,8 @@ fn register_all(table: &mut HostTable) {
     winmm::register(table);
     shlwapi::register(table);
     ole32::register(table);
+    com::register(table);
+    crate::d3d8::register(table);
 }
 
 /// How the guest process is set up.
@@ -169,6 +172,8 @@ pub struct Process {
     pub start: Instant,
     pub unhandled_filter: AtomicU32,
     pub error_mode: AtomicU32,
+    /// Host COM objects visible to the guest.
+    pub com: com::ComTable,
     thread_starter: Mutex<Option<ThreadStarter>>,
     self_ref: Weak<Process>,
 }
@@ -223,6 +228,7 @@ impl Process {
             start: Instant::now(),
             unhandled_filter: AtomicU32::new(0),
             error_mode: AtomicU32::new(0),
+            com: com::ComTable::default(),
             thread_starter: Mutex::new(None),
             self_ref: weak.clone(),
         }))

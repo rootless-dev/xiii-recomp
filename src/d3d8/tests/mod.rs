@@ -1,0 +1,152 @@
+//! Rendering tests: drive the host object model on an offscreen back
+//! buffer, read the pixels back and compare them with what Direct3D 8
+//! produces.
+
+mod com;
+mod game;
+mod render;
+mod utex;
+
+use std::sync::Arc;
+
+use super::device::Device;
+use super::gpu::Gpu;
+use super::resources::{Image, ImageKind, SurfaceRef};
+use super::types::*;
+use crate::win32::testing::TestEnv;
+
+pub struct Harness {
+    pub env: TestEnv,
+    pub dev: Arc<Device>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Harness {
+    /// A device with a `width` x `height` X8R8G8B8 back buffer and, when
+    /// `depth`, a D24S8 depth-stencil buffer.
+    pub fn new(width: u32, height: u32, depth: bool) -> Harness {
+        Self::with_format(width, height, depth, fmt::X8R8G8B8)
+    }
+
+    pub fn with_format(width: u32, height: u32, depth: bool, format: u32) -> Harness {
+        let gpu = Gpu::shared().expect("Metal device (MTLCreateSystemDefaultDevice returned nil)");
+        let env = TestEnv::new();
+        let params = PresentParameters {
+            back_buffer_width: width,
+            back_buffer_height: height,
+            back_buffer_format: format,
+            back_buffer_count: 1,
+            swap_effect: SWAPEFFECT_DISCARD,
+            windowed: 1,
+            enable_auto_depth_stencil: u32::from(depth),
+            auto_depth_stencil_format: fmt::D24S8,
+            ..Default::default()
+        };
+        let dev = Device::new(gpu, env.process.clone(), &params, 0, CREATE_HARDWARE_VERTEXPROCESSING).expect("device");
+        Harness { env, dev, width, height }
+    }
+
+    pub fn pixels(&self) -> Vec<u32> {
+        self.dev.read_surface(&self.dev.render_target())
+    }
+
+    /// RGB of every pixel (alpha dropped).
+    pub fn rgb(&self) -> Vec<u32> {
+        self.pixels().iter().map(|p| p & 0xff_ffff).collect()
+    }
+
+    pub fn clear(&self, color: u32) {
+        assert_eq!(self.dev.clear(&[], CLEAR_TARGET, color, 1.0, 0), D3D_OK);
+    }
+
+    /// A texture with one level filled with `argb` pixels (row-major).
+    pub fn texture_argb(&self, w: u32, h: u32, argb: &[u32]) -> Arc<Image> {
+        let tex = self.dev.create_image(ImageKind::Texture, w, h, 1, 0, fmt::A8R8G8B8, POOL_MANAGED).unwrap();
+        let (ptr, pitch) = tex.lock(0, 0, None, 0).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                self.env.mem().write_u32(ptr + y * pitch + 4 * x, argb[(y * w + x) as usize]).unwrap();
+            }
+        }
+        tex.unlock(0, 0).unwrap();
+        tex
+    }
+
+    /// Sets the state for untextured, unlit, pre-transformed drawing.
+    pub fn plain(&self) {
+        let d = &self.dev;
+        d.set_render_state(rs::LIGHTING, 0);
+        d.set_render_state(rs::CULLMODE, CULL_NONE);
+        d.set_render_state(rs::ZENABLE, 0);
+        d.set_texture_stage_state(0, tss::COLOROP, top::SELECTARG1);
+        d.set_texture_stage_state(0, tss::COLORARG1, ta::DIFFUSE);
+        d.set_texture_stage_state(0, tss::ALPHAOP, top::SELECTARG1);
+        d.set_texture_stage_state(0, tss::ALPHAARG1, ta::DIFFUSE);
+    }
+}
+
+/// Builds vertex data from 32-bit words.
+#[derive(Default)]
+pub struct Verts(pub Vec<u8>);
+
+impl Verts {
+    pub fn fs(mut self, v: &[f32]) -> Self {
+        for x in v {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+        self
+    }
+
+    pub fn u(mut self, v: u32) -> Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+}
+
+/// XYZRHW|DIFFUSE vertices (stride 20).
+pub fn rhw_colored(points: &[(f32, f32, f32, u32)]) -> Vec<u8> {
+    let mut v = Verts::default();
+    for &(x, y, z, c) in points {
+        v = v.fs(&[x, y, z, 1.0]).u(c);
+    }
+    v.0
+}
+
+/// XYZRHW|DIFFUSE|TEX1 vertices (stride 28).
+pub fn rhw_textured(points: &[(f32, f32, u32, f32, f32)]) -> Vec<u8> {
+    let mut v = Verts::default();
+    for &(x, y, c, s, t) in points {
+        v = v.fs(&[x, y, 0.5, 1.0]).u(c).fs(&[s, t]);
+    }
+    v.0
+}
+
+/// A screen-space quad as a triangle strip covering [x0,x1) x [y0,y1)
+/// in D3D pixel-edge coordinates (pixel centres are at integers, so the
+/// edges are at -0.5 offsets).
+pub fn quad(x0: f32, y0: f32, x1: f32, y1: f32, color: u32) -> Vec<u8> {
+    rhw_colored(&[(x0 - 0.5, y0 - 0.5, 0.5, color), (x1 - 0.5, y0 - 0.5, 0.5, color), (x0 - 0.5, y1 - 0.5, 0.5, color), (x1 - 0.5, y1 - 0.5, 0.5, color)])
+}
+
+pub fn textured_quad(x0: f32, y0: f32, x1: f32, y1: f32, color: u32, s0: f32, t0: f32, s1: f32, t1: f32) -> Vec<u8> {
+    rhw_textured(&[
+        (x0 - 0.5, y0 - 0.5, color, s0, t0),
+        (x1 - 0.5, y0 - 0.5, color, s1, t0),
+        (x0 - 0.5, y1 - 0.5, color, s0, t1),
+        (x1 - 0.5, y1 - 0.5, color, s1, t1),
+    ])
+}
+
+pub const FVF_RHW_COLOR: u32 = fvf::XYZRHW | fvf::DIFFUSE;
+pub const FVF_RHW_COLOR_TEX1: u32 = fvf::XYZRHW | fvf::DIFFUSE | 0x100;
+
+/// Asserts two colours match within `tol` per channel.
+#[track_caller]
+pub fn assert_near(actual: u32, expected: u32, tol: i32) {
+    for s in [0, 8, 16, 24] {
+        let a = ((actual >> s) & 0xff) as i32;
+        let e = ((expected >> s) & 0xff) as i32;
+        assert!((a - e).abs() <= tol, "got {actual:#010x}, expected {expected:#010x} (±{tol})");
+    }
+}
