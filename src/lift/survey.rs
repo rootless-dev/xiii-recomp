@@ -93,6 +93,13 @@ impl ModuleSurvey {
         if !histogram.is_empty() {
             let line: Vec<String> = histogram.iter().map(|(m, n)| format!("{m} {n}")).collect();
             let _ = writeln!(s, "trapped: {}", line.join(", "));
+            let sites: Vec<String> = self
+                .functions
+                .iter()
+                .flat_map(|f| f.report.unimplemented.iter().map(move |(at, m)| format!("{m}@{at:#x} (in {:#x})", f.entry)))
+                .take(12)
+                .collect();
+            let _ = writeln!(s, "trap sites: {}", sites.join(", "));
         }
         for f in self.functions.iter().filter(|f| f.error.is_some()).take(10) {
             let _ = writeln!(s, "failed {:#010x}: {}", f.entry, f.error.as_deref().unwrap_or(""));
