@@ -15,6 +15,7 @@ pub struct ImageBuilder {
     imports: Vec<Import>,
     exports: Vec<Export>,
     entry: u32,
+    name: String,
 }
 
 impl ImageBuilder {
@@ -28,6 +29,7 @@ impl ImageBuilder {
             imports: Vec::new(),
             exports: Vec::new(),
             entry: TEXT,
+            name: "test.dll".into(),
         }
     }
 
@@ -47,10 +49,22 @@ impl ImageBuilder {
     }
 
     /// Adds an import whose IAT slot is the next `.rdata` dword.
-    pub fn import(mut self, name: &str) -> Self {
+    pub fn import(self, name: &str) -> Self {
+        self.import_from("TEST.dll", name)
+    }
+
+    /// Adds an import of `dll!name` whose IAT slot is the next `.rdata`
+    /// dword.
+    pub fn import_from(mut self, dll: &str, name: &str) -> Self {
         let slot = RDATA + self.rdata.len() as u32;
         self.rdata.extend_from_slice(&[0; 4]);
-        self.imports.push(Import { dll: "TEST.dll".into(), symbol: ImportSymbol::Name(name.into()), iat_rva: slot });
+        self.imports.push(Import { dll: dll.into(), symbol: ImportSymbol::Name(name.into()), iat_rva: slot });
+        self
+    }
+
+    /// Names the image (the module name the loader registers).
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = name.into();
         self
     }
 
@@ -65,7 +79,7 @@ impl ImageBuilder {
         data[TEXT as usize..TEXT as usize + self.text.len()].copy_from_slice(&self.text);
         data[RDATA as usize..RDATA as usize + self.rdata.len()].copy_from_slice(&self.rdata);
         Image {
-            name: "test.dll".into(),
+            name: self.name,
             base: BASE,
             size_of_image: SIZE,
             entry: self.entry,

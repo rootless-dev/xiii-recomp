@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 use std::time::Instant;
 
-use crate::cpu::{Cpu, EAX, EBX, ECX, EDX, GuestFn};
+use crate::cpu::{Cpu, EAX, EBX, ECX, EDX, ESP, GuestFn};
 
 /// Value types of helper parameters and results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,27 @@ const fn helper(name: &'static str, params: &'static [Ty], ret: Option<Ty>) -> H
 /// `fn(cpu, target)`: runs the guest code at `target` as a call. Used for
 /// indirect calls and jumps and for direct ones to unknown functions.
 pub const DISPATCH: Helper = helper("xiii_dispatch", &[Ty::Ptr, Ty::I32], None);
+/// `fn(cpu, ret, slot, entry_esp, function) -> action`: a call returned
+/// with `cpu.ret_addr != ret`, so the callee did not return to this call
+/// site (`ret` is the call's return address, `slot` the stack address it
+/// was pushed to, `entry_esp` the stack pointer at entry of the calling
+/// function and `function` its entry address). The action is one of
+/// [`ACTION_CONTINUE`], [`ACTION_PROPAGATE`] and [`ACTION_RESUME`].
+pub const RETURNED: Helper = helper("xiii_returned", &[Ty::Ptr, Ty::I32, Ty::I32, Ty::I32, Ty::I32], Some(Ty::I32));
+/// `fn(cpu, target, entry_esp) -> dispatch`: an indirect `jmp` to
+/// `target` with all state synced. Nonzero asks the lifted code to run
+/// `target` through [`DISPATCH`] as a tail call; zero means the helper
+/// handled the transfer (a return through a jump or a non-local jump) and
+/// the function just returns.
+pub const JUMP: Helper = helper("xiii_jump", &[Ty::Ptr, Ty::I32, Ty::I32], Some(Ty::I32));
+
+/// Continue after the call as after a normal return.
+pub const ACTION_CONTINUE: i64 = 0;
+/// Return from the calling function at once: its guest frame is gone.
+pub const ACTION_PROPAGATE: i64 = 1;
+/// Reload all guest state and continue at the block `cpu.resume_eip`.
+pub const ACTION_RESUME: i64 = 2;
+
 /// `fn(cpu, eip)`: an instruction the lifter does not translate. All guest
 /// state is in `cpu` when it is called; execution continues after the
 /// instruction when it returns, so it may emulate the instruction.
@@ -87,6 +108,8 @@ pub const FRSTOR: Helper = helper("xiii_frstor", &[Ty::Ptr, Ty::Ptr], None);
 #[allow(dead_code, reason = "for runtimes linking object-file output")]
 pub const ALL: &[Helper] = &[
     DISPATCH,
+    RETURNED,
+    JUMP,
     UNIMPLEMENTED,
     DIVIDE_ERROR,
     INTERRUPT,
@@ -116,6 +139,8 @@ pub const ALL: &[Helper] = &[
 pub fn default_symbols() -> Vec<(&'static str, *const u8)> {
     vec![
         (DISPATCH.name, xiii_dispatch as *const u8),
+        (RETURNED.name, xiii_returned as *const u8),
+        (JUMP.name, xiii_jump as *const u8),
         (UNIMPLEMENTED.name, xiii_unimplemented_instruction as *const u8),
         (DIVIDE_ERROR.name, xiii_divide_error as *const u8),
         (INTERRUPT.name, xiii_interrupt as *const u8),
@@ -161,6 +186,85 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         // SAFETY: registered functions follow the guest ABI.
         Some(f) => unsafe { f(cpu) },
         None => fatal(&format!("dispatch to unknown guest address {target:#010x}")),
+    }
+}
+
+/// Default return check: without a runtime there is nothing a non-local
+/// return can go back to.
+///
+/// # Safety
+/// `cpu` must point to a valid `Cpu`.
+pub unsafe extern "C" fn xiii_returned(cpu: *mut Cpu, ret: u32, slot: u32, _entry_esp: u32, function: u32) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let cpu = unsafe { &*cpu };
+    fatal(&format!(
+        "call at {:#010x} (in function {function:#010x}, return slot {slot:#010x}) returned to {:#010x} from slot {:#010x}",
+        ret, cpu.ret_addr, cpu.ret_slot
+    ))
+}
+
+/// How an indirect `jmp` leaves its function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpKind {
+    /// The stack is the function's own (or the jump re-pushed the return
+    /// address): `target` runs as a tail call.
+    TailCall,
+    /// The function popped its return address and jumps to it.
+    Return,
+    /// The stack pointer moved above the function's frame to some outer
+    /// frame: a non-local transfer (C++ catch continuation, `longjmp`).
+    NonLocal,
+}
+
+/// Reads a guest dword through the CPU's memory base.
+///
+/// # Safety
+/// `addr` must be mapped guest memory.
+pub unsafe fn guest_u32(cpu: &Cpu, addr: u32) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { std::ptr::read_unaligned(cpu.mem_base.add(addr as usize).cast::<u32>()) }
+}
+
+/// Classifies an indirect `jmp` to `target` from a function entered with
+/// stack pointer `entry_esp` (which pointed at its return address).
+///
+/// # Safety
+/// `cpu` must be valid and its stack mapped.
+pub unsafe fn classify_jump(cpu: &Cpu, target: u32, entry_esp: u32) -> JumpKind {
+    let esp = cpu.regs[ESP];
+    if esp <= entry_esp {
+        return JumpKind::TailCall;
+    }
+    // SAFETY: both addresses are on the guest stack.
+    let (return_address, top) = unsafe { (guest_u32(cpu, entry_esp), guest_u32(cpu, esp)) };
+    if target == return_address {
+        JumpKind::Return
+    } else if top == return_address {
+        JumpKind::TailCall
+    } else {
+        JumpKind::NonLocal
+    }
+}
+
+/// Default indirect jump: tail calls and returns through a jump; a
+/// non-local jump needs the runtime.
+///
+/// # Safety
+/// `cpu` must point to a valid `Cpu` whose stack is mapped.
+pub unsafe extern "C" fn xiii_jump(cpu: *mut Cpu, target: u32, entry_esp: u32) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let cpu = unsafe { &mut *cpu };
+    match unsafe { classify_jump(cpu, target, entry_esp) } {
+        JumpKind::TailCall => 1,
+        JumpKind::Return => {
+            cpu.ret_addr = target;
+            cpu.ret_slot = entry_esp;
+            0
+        }
+        JumpKind::NonLocal => fatal(&format!(
+            "non-local jump to {target:#010x} with esp {:#010x} above the frame at {entry_esp:#010x}",
+            cpu.regs[ESP]
+        )),
     }
 }
 

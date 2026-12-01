@@ -11,6 +11,7 @@ mod lift;
 mod loader;
 mod mem;
 mod pe;
+mod runtime;
 mod win32;
 mod window_test;
 
@@ -29,7 +30,21 @@ const USAGE: &str = "usage:
   xiii-recomp imports <game-dir>             list the system imports the game needs
   xiii-recomp load <game-dir>                map the game modules and show the load map
   xiii-recomp lift <file>                    lift every function of a DLL and report coverage
-  xiii-recomp window-test [seconds]          open a test window and print the input it receives";
+  xiii-recomp window-test [seconds]          open a test window and print the input it receives
+  xiii-recomp run <game-dir> [options] [-- <game arguments>]
+                                             recompile the game and run it
+      --trace          log host import calls with arguments and results (stderr)
+      --trace-calls    also log every guest function entry
+      --data <dir>     where the game's file writes go (default:
+                       ~/Library/Application Support/xiii-recomp)
+      --in-place       write into the game directory instead
+      --cd <image|dir> disc image for the CD-ROM drive D:, or a directory
+                       with the disc images (the play disc XIII_CD2 is used)
+      --threads <n>    lifting threads (default: all cores)
+      --fake-import DLL!Symbol=value[:argbytes]
+                       debugging aid: make an unimplemented import return
+                       `value` and pop `argbytes` (logged on every use)
+      --verify         run Cranelift's IR verifier on every function";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,8 +78,42 @@ fn run(args: &[String]) -> Result<()> {
         ["lift", file] => lift_survey(Path::new(file)),
         ["window-test"] => window_test::run(5),
         ["window-test", seconds] => window_test::run(seconds.parse()?),
+        ["run", game, rest @ ..] => run_game(Path::new(game), rest),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn run_game(game: &Path, args: &[&str]) -> Result<()> {
+    let mut options = runtime::runner::RunOptions::default();
+    let mut data = std::env::var_os("HOME")
+        .map(|home| Path::new(&home).join("Library/Application Support/xiii-recomp"));
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        match arg {
+            "--trace" => options.trace.imports = true,
+            "--trace-calls" => {
+                options.trace.imports = true;
+                options.trace.calls = true;
+            }
+            "--verify" => options.verify = true,
+            "--threads" => options.threads = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.parse()?,
+            "--data" => data = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--in-place" => data = None,
+            "--cd" => options.cd = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--fake-import" => {
+                options.fakes.push(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.to_string());
+            }
+            "--" => {
+                options.args = iter.map(|s| s.to_string()).collect();
+                break;
+            }
+            other => bail!("unknown option {other}\n{USAGE}"),
+        }
+    }
+    options.data_dir = data;
+    let code = runtime::runner::run(game, &options)?;
+    println!("xiii-recomp: the game's main thread returned {code:#x}");
+    std::process::exit(code)
 }
 
 fn analyze(args: &[&str]) -> Result<()> {

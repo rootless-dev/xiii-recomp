@@ -32,6 +32,9 @@ pub struct Disc {
     image: PathBuf,
     layout: Layout,
     pub volume: String,
+    /// Volume serial number as Windows' CD file system reports it: the
+    /// bytewise sums of the mounted volume descriptor's dwords.
+    pub serial: u32,
     pub files: Vec<DiscEntry>,
 }
 
@@ -43,6 +46,7 @@ impl Disc {
             image: image.to_path_buf(),
             layout,
             volume: String::new(),
+            serial: 0,
             files: Vec::new(),
         };
         disc.read_tree()
@@ -92,10 +96,12 @@ impl Disc {
             match vd[0] {
                 1 if root.is_none() => {
                     self.volume = String::from_utf8_lossy(&vd[40..72]).trim().to_string();
+                    self.serial = descriptor_serial(&vd);
                     root = Some((extent.0, extent.1, false));
                 }
                 // Joliet supplementary descriptor: long, case-preserving names.
                 2 if matches!(&vd[88..91], b"%/@" | b"%/C" | b"%/E") => {
+                    self.serial = descriptor_serial(&vd);
                     root = Some((extent.0, extent.1, true));
                 }
                 _ => {}
@@ -145,6 +151,18 @@ impl Disc {
         }
         Ok(())
     }
+}
+
+/// Each byte of the serial is the (wrapping) sum of the descriptor bytes at
+/// the same position within every dword.
+fn descriptor_serial(vd: &[u8]) -> u32 {
+    let mut sums = [0u8; 4];
+    for chunk in vd.chunks_exact(4) {
+        for (sum, &b) in sums.iter_mut().zip(chunk) {
+            *sum = sum.wrapping_add(b);
+        }
+    }
+    u32::from_le_bytes(sums)
 }
 
 fn decode_name(raw: &[u8], joliet: bool) -> String {

@@ -138,8 +138,13 @@ pub fn naive_functions(image: &Image) -> Vec<(Function, Vec<String>)> {
             let block = function.blocks[0];
             let outside = |t: u32| t < block.start || t >= block.end;
             let tables = find_switch_tables(image, &function);
-            let input =
-                LiftInput { function: &function, code: &image.data, code_base: base, switch_tables: &tables };
+            let input = LiftInput {
+                function: &function,
+                code: &image.data,
+                code_base: base,
+                switch_tables: &tables,
+                resume_points: &[],
+            };
             let mut targets: Vec<u32> = tables.values().flatten().copied().filter(|&t| outside(t)).collect();
             for ins in decode_reachable(&input) {
                 if ins.op_count() == 0 || ins.op_kind(0) != OpKind::NearBranch32 {
@@ -189,8 +194,13 @@ pub fn find_switch_tables(image: &Image, function: &Function) -> HashMap<u32, Ve
     let mut tables: HashMap<u32, Vec<u32>> = HashMap::new();
     // New tables add decoding roots, which can reveal more tables.
     loop {
-        let input =
-            LiftInput { function, code: &image.data, code_base: image.base, switch_tables: &tables };
+        let input = LiftInput {
+            function,
+            code: &image.data,
+            code_base: image.base,
+            switch_tables: &tables,
+            resume_points: &[],
+        };
         let mut found = Vec::new();
         for ins in decode_reachable(&input) {
             let is_table_jump = ins.flow_control() == FlowControl::IndirectBranch
@@ -238,7 +248,13 @@ pub fn lift_module(jit: &mut JitLifter, image: &Image) -> ModuleSurvey {
     for (f, _) in &functions {
         resolver.functions.insert(f.entry, guest_symbol(f.entry));
         let tables = find_switch_tables(image, f);
-        let input = LiftInput { function: f, code: &image.data, code_base: image.base, switch_tables: &tables };
+        let input = LiftInput {
+            function: f,
+            code: &image.data,
+            code_base: image.base,
+            switch_tables: &tables,
+            resume_points: &[],
+        };
         if let Ok(targets) = flag_returning_call_targets(&input) {
             resolver.flag_returning.extend(targets);
         }
@@ -247,7 +263,13 @@ pub fn lift_module(jit: &mut JitLifter, image: &Image) -> ModuleSurvey {
     let started = Instant::now();
     let mut surveyed = Vec::with_capacity(functions.len());
     for ((function, names), tables) in functions.into_iter().zip(all_tables) {
-        let input = LiftInput { function: &function, code: &image.data, code_base: image.base, switch_tables: &tables };
+        let input = LiftInput {
+            function: &function,
+            code: &image.data,
+            code_base: image.base,
+            switch_tables: &tables,
+            resume_points: &[],
+        };
         let end = function.blocks[0].end;
         let entry = function.entry;
         match jit.lift(&input, &resolver, &guest_symbol(entry)) {

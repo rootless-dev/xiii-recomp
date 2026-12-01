@@ -225,7 +225,9 @@ macro_rules! impl_handler {
                     at += $arg::SLOTS;
                 )*
                 let result = self(ctx, $($arg),*);
-                result.encode(ctx);
+                if !crate::runtime::is_unwinding(ctx.cpu) {
+                    result.encode(ctx);
+                }
             }
         }
     };
@@ -273,8 +275,26 @@ pub unsafe fn enter<F: Handler<A>, A>(cpu: *mut Cpu, f: F, name: &'static str, s
             .unwrap_or("non-string panic");
         fatal(format_args!("{name} panicked: {message}"));
     }
+    // A guest call made by the implementation left through a non-local
+    // transfer: the CPU belongs to the transfer now.
+    if crate::runtime::is_unwinding(ctx.cpu) {
+        return;
+    }
     let popped = if stdcall { 4 + 4 * F::SLOTS as u32 } else { 4 };
+    ctx.cpu.ret_addr = ctx.mem().read_u32(esp).unwrap_or(0);
+    ctx.cpu.ret_slot = esp;
     ctx.cpu.regs[ESP] = esp.wrapping_add(popped);
+}
+
+/// Returns from a host import written as a raw `GuestFn` (without the
+/// `stdcall!`/`cdecl!` adapters): records the return in `Cpu::ret_addr` and
+/// `Cpu::ret_slot`, as every return to guest code must (the lifted caller
+/// checks them), then pops the return address and `arg_bytes` of arguments.
+pub fn return_to_guest(cpu: &mut Cpu, mem: &GuestMemory, arg_bytes: u32) {
+    let esp = cpu.regs[ESP];
+    cpu.ret_addr = mem.read_u32(esp).unwrap_or(0);
+    cpu.ret_slot = esp;
+    cpu.regs[ESP] = esp.wrapping_add(4 + arg_bytes);
 }
 
 /// Number of stack bytes a stdcall implementation pops besides the return
