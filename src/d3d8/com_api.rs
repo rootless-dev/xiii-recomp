@@ -25,6 +25,7 @@ use crate::win32::Process;
 use crate::win32::abi::{Ctx, stdcall};
 use crate::win32::com::{Guid, Interface, guid};
 use crate::win32::table::HostTable;
+use crate::win32::user32::window::{self, WindowedState};
 
 const DLL: &str = "d3d8";
 
@@ -167,6 +168,8 @@ pub struct DeviceCom {
     buffers: Mutex<HashMap<u64, u32>>,
     surfaces: Mutex<HashMap<(u64, u32, u32), u32>>,
     bound: Mutex<Bindings>,
+    /// The device window as it was before full screen took it over.
+    windowed: Mutex<Option<WindowedState>>,
 }
 
 impl Drop for DeviceCom {
@@ -387,9 +390,23 @@ fn d3d_get_adapter_display_mode(ctx: &mut Ctx, _this: u32, adapter: u32, out: u3
     Ok(D3D_OK)
 }
 
-/// A full-screen device switches the display to its back buffer's mode,
-/// a windowed one runs in the desktop's mode, as in Windows.
-fn apply_display_mode(ctx: &mut Ctx, params: &PresentParameters) {
+/// A full-screen device switches the display to its back buffer's mode and
+/// turns its window into a frameless one covering the screen; a windowed
+/// one runs in the desktop's mode, in the window as it was. As in Windows.
+fn apply_display_mode(ctx: &mut Ctx, params: &PresentParameters, focus: u32, saved: &mut Option<WindowedState>) {
+    set_display_mode(ctx, params);
+    let window = if params.device_window != 0 { params.device_window } else { focus };
+    if params.windowed == 0 {
+        let entered = window::enter_fullscreen(ctx, window, params.back_buffer_width, params.back_buffer_height);
+        if saved.is_none() {
+            *saved = entered;
+        }
+    } else if let Some(state) = saved.take() {
+        window::leave_fullscreen(ctx, state);
+    }
+}
+
+fn set_display_mode(ctx: &mut Ctx, params: &PresentParameters) {
     use crate::win32::user32::misc;
     let current = misc::current_display_mode(ctx);
     let wanted = if params.windowed != 0 {
@@ -459,7 +476,8 @@ fn d3d_create_device(ctx: &mut Ctx, this: u32, adapter: u32, dev_type: u32, focu
     // D3D fills in the defaults it chose.
     let chosen = device.params();
     write_words(ctx, params, &chosen.to_words())?;
-    apply_display_mode(ctx, &chosen);
+    let mut windowed = None;
+    apply_display_mode(ctx, &chosen, focus, &mut windowed);
     ctx.process.com.add_ref(this);
     let host = Arc::new(DeviceCom {
         device,
@@ -470,6 +488,7 @@ fn d3d_create_device(ctx: &mut Ctx, this: u32, adapter: u32, dev_type: u32, focu
         buffers: Mutex::default(),
         surfaces: Mutex::default(),
         bound: Mutex::default(),
+        windowed: Mutex::new(windowed),
     });
     let dev = new_object(ctx, &IDIRECT3DDEVICE8, host.clone());
     host.this.store(dev, Ordering::Relaxed);
@@ -551,7 +570,9 @@ fn dev_reset(ctx: &mut Ctx, this: u32, params: u32) -> Result<u32, Fault> {
     if r == D3D_OK {
         let chosen = d.device.params();
         write_words(ctx, params, &chosen.to_words())?;
-        apply_display_mode(ctx, &chosen);
+        let mut windowed = *d.windowed.lock().unwrap();
+        apply_display_mode(ctx, &chosen, d.device.creation.2, &mut windowed);
+        *d.windowed.lock().unwrap() = windowed;
     }
     Ok(r)
 }
@@ -1516,8 +1537,33 @@ fn register_resource_common(t: &mut HostTable, iface: &'static Interface) {
     }
 }
 
+const E_FAIL: u32 = 0x8000_4005;
+
+/// `ValidateVertexShader(code, declaration, caps, return_errors, errors)`:
+/// accepts vs.1.0 and vs.1.1 bytecode, as the runtime does, and never
+/// returns an error text.
+fn validate_vertex_shader(ctx: &mut Ctx, code: u32, _declaration: u32, _caps: u32, _return_errors: u32, errors: u32) -> Result<u32, Fault> {
+    if errors != 0 {
+        ctx.mem().write_u32(errors, 0)?;
+    }
+    let version = if code == 0 { 0 } else { ctx.mem().read_u32(code)? };
+    Ok(if matches!(version, 0xFFFE_0100 | 0xFFFE_0101) { D3D_OK } else { E_FAIL })
+}
+
+/// `ValidatePixelShader(code, caps, return_errors, errors)`: accepts
+/// ps.1.0 to ps.1.4 bytecode.
+fn validate_pixel_shader(ctx: &mut Ctx, code: u32, _caps: u32, _return_errors: u32, errors: u32) -> Result<u32, Fault> {
+    if errors != 0 {
+        ctx.mem().write_u32(errors, 0)?;
+    }
+    let version = if code == 0 { 0 } else { ctx.mem().read_u32(code)? };
+    Ok(if (0xFFFF_0100..=0xFFFF_0104).contains(&version) { D3D_OK } else { E_FAIL })
+}
+
 pub fn register(t: &mut HostTable) {
     t.add(DLL, "Direct3DCreate8", stdcall!(direct3d_create8));
+    t.add(DLL, "ValidateVertexShader", stdcall!(validate_vertex_shader));
+    t.add(DLL, "ValidatePixelShader", stdcall!(validate_pixel_shader));
 
     let d = &IDIRECT3D8;
     d.register_unknown(t);

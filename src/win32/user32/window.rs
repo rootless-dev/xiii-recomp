@@ -1107,6 +1107,40 @@ fn change_style(ctx: &mut Ctx, hwnd: u32, index: i32, value: u32) -> u32 {
     old
 }
 
+/// Style, extended style and rectangle of a window before a full-screen
+/// Direct3D device took it over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowedState {
+    pub hwnd: u32,
+    style: u32,
+    ex_style: u32,
+    rect: Rect,
+}
+
+/// What a full-screen Direct3D device does to its window: the frame goes,
+/// and the window becomes a topmost popup covering the `width`×`height`
+/// screen. Returns what `leave_fullscreen` restores.
+pub fn enter_fullscreen(ctx: &mut Ctx, hwnd: u32, width: u32, height: u32) -> Option<WindowedState> {
+    let saved = user(ctx).window(hwnd).map(|w| WindowedState { hwnd, style: w.style, ex_style: w.ex_style, rect: w.rect })?;
+    let style = (saved.style | WS_POPUP | WS_SYSMENU) & !(WS_CAPTION | WS_THICKFRAME);
+    let ex_style = saved.ex_style & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
+    change_style(ctx, hwnd, GWL_STYLE, style);
+    change_style(ctx, hwnd, GWL_EXSTYLE, ex_style);
+    set_window_pos(ctx, hwnd, HWND_TOPMOST, 0, 0, width as i32, height as i32, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    Some(saved)
+}
+
+/// Gives a window back the style and place it had before `enter_fullscreen`.
+pub fn leave_fullscreen(ctx: &mut Ctx, saved: WindowedState) {
+    if !window_exists(ctx, saved.hwnd) {
+        return;
+    }
+    change_style(ctx, saved.hwnd, GWL_STYLE, saved.style);
+    change_style(ctx, saved.hwnd, GWL_EXSTYLE, saved.ex_style);
+    let r = saved.rect;
+    set_window_pos(ctx, saved.hwnd, HWND_NOTOPMOST, r.left, r.top, r.width(), r.height(), SWP_FRAMECHANGED | SWP_NOACTIVATE);
+}
+
 fn set_window_long(ctx: &mut Ctx, hwnd: u32, index: i32, value: u32, enc: Enc) -> u32 {
     if !window_exists(ctx, hwnd) || hwnd == user(ctx).desktop {
         return ctx.fail(ERROR_INVALID_WINDOW_HANDLE, 0);

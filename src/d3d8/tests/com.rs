@@ -7,6 +7,23 @@ use crate::win32::com::{Interface, call_method};
 use crate::win32::testing::TestEnv;
 
 #[test]
+fn shader_validation_accepts_the_versions_the_runtime_accepts() {
+    let mut env = TestEnv::new();
+    let code = env.alloc(8);
+    let errors = env.alloc(4);
+    env.mem().write_u32(errors, 0xdead).unwrap();
+    env.mem().write_u32(code, 0xFFFE_0101).unwrap();
+    assert_eq!(env.call("d3d8", "ValidateVertexShader", &[code, 0, 0, 1, errors]), D3D_OK);
+    assert_eq!(env.u32_at(errors), 0, "no error text");
+    env.mem().write_u32(code, 0xFFFE_0200).unwrap();
+    assert_ne!(env.call("d3d8", "ValidateVertexShader", &[code, 0, 0, 0, 0]), D3D_OK);
+    env.mem().write_u32(code, 0xFFFF_0104).unwrap();
+    assert_eq!(env.call("d3d8", "ValidatePixelShader", &[code, 0, 0, 0]), D3D_OK);
+    env.mem().write_u32(code, 0xFFFE_0101).unwrap();
+    assert_ne!(env.call("d3d8", "ValidatePixelShader", &[code, 0, 0, 0]), D3D_OK);
+}
+
+#[test]
 fn every_interface_method_has_a_host_function() {
     let table = crate::win32::host_table();
     for iface in INTERFACES {
@@ -57,6 +74,63 @@ impl Guest {
     fn u32(&self, addr: u32) -> u32 {
         self.env.u32_at(addr)
     }
+}
+
+/// A full-screen device covers the screen with its window, frameless (the
+/// engine never sizes the window itself), and a windowed `Reset` gives the
+/// window back its frame and place.
+#[test]
+fn full_screen_device_takes_over_its_window() {
+    use crate::win32::guest_call::{CallConv, ClosureGuest, call_import};
+    use crate::win32::user32::consts::*;
+    let mut g = Guest { env: TestEnv::new() };
+    let guest = ClosureGuest::new();
+    guest.bind(0x7300_0000, 4, CallConv::Stdcall, |cpu, a| call_import(cpu, "user32", "DefWindowProcA", a));
+    g.env.process.set_guest_invoker(guest.clone());
+    let name = g.env.cstr("Viewport");
+    let wc = g.env.alloc(48);
+    for (k, v) in [48, 0, 0x7300_0000, 0, 0, 0, 0, 0, 6, 0, name, 0].iter().enumerate() {
+        g.env.mem().write_u32(wc + 4 * k as u32, *v).unwrap();
+    }
+    assert_ne!(g.env.call("user32", "RegisterClassExA", &[wc]), 0);
+    let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    let hwnd = g.env.call("user32", "CreateWindowExA", &[0, name, 0, style, 30, 40, 328, 247, 0, 0, 0, 0]);
+    assert_ne!(hwnd, 0);
+    let rect = g.env.alloc(16);
+    let window_rect = |g: &mut Guest| {
+        g.env.call("user32", "GetWindowRect", &[hwnd, rect]);
+        (0..4).map(|k| g.u32(rect + 4 * k) as i32).collect::<Vec<_>>()
+    };
+    let before = window_rect(&mut g);
+
+    let d3d = g.env.call("d3d8", "Direct3DCreate8", &[D3D_SDK_VERSION]);
+    let pp = g.env.alloc(52);
+    let params = |windowed: u32| PresentParameters {
+        back_buffer_width: 640,
+        back_buffer_height: 480,
+        back_buffer_format: fmt::X8R8G8B8,
+        back_buffer_count: 1,
+        swap_effect: SWAPEFFECT_DISCARD,
+        windowed,
+        ..Default::default()
+    };
+    for (k, w) in params(0).to_words().iter().enumerate() {
+        g.env.mem().write_u32(pp + 4 * k as u32, *w).unwrap();
+    }
+    let out = g.out();
+    assert_eq!(g.call(d3d, &IDIRECT3D8, "CreateDevice", &[0, DEVTYPE_HAL, hwnd, CREATE_HARDWARE_VERTEXPROCESSING, pp, out]), D3D_OK);
+    let dev = g.u32(out);
+    assert_eq!(window_rect(&mut g), vec![0, 0, 640, 480]);
+    let now = g.env.call("user32", "GetWindowLongA", &[hwnd, GWL_STYLE as u32]);
+    assert_eq!(now & WS_CAPTION, 0, "no frame");
+    assert_ne!(now & WS_POPUP, 0);
+
+    for (k, w) in params(1).to_words().iter().enumerate() {
+        g.env.mem().write_u32(pp + 4 * k as u32, *w).unwrap();
+    }
+    assert_eq!(g.call(dev, &IDIRECT3DDEVICE8, "Reset", &[pp]), D3D_OK);
+    assert_eq!(window_rect(&mut g), before);
+    assert_eq!(g.env.call("user32", "GetWindowLongA", &[hwnd, GWL_STYLE as u32]) & WS_CAPTION, WS_CAPTION);
 }
 
 #[test]
