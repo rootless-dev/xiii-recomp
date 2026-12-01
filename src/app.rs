@@ -39,6 +39,8 @@ pub struct Options {
     pub exit_after: Option<Duration>,
     /// Holds back `--trace` output for this long after the start.
     pub trace_after: Option<Duration>,
+    /// Scripted key presses and clicks.
+    pub input: Vec<host::script::Step>,
     /// Give the game the engine's own `-nosound` switch, so that it does
     /// not start its audio subsystem.
     pub no_sound: bool,
@@ -62,6 +64,9 @@ pub fn run(game: &Path, mut options: Options) -> Result<()> {
     }
     if let Some(limit) = options.exit_after {
         watchdog(runtime.process.clone(), limit)?;
+    }
+    if !options.input.is_empty() {
+        host::script::start(options.input)?;
     }
     host::run(move || {
         let code = match runner::run_main(&runtime) {

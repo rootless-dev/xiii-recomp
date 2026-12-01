@@ -191,6 +191,12 @@ fn window_of(event: &NSEvent) -> Option<u32> {
     WINDOWS.with_borrow(|windows| windows.iter().find(|(_, w)| w.window.windowNumber() == number).map(|(h, _)| *h))
 }
 
+/// The guest window behind an AppKit window.
+fn window_of_ns(window: &NSWindow) -> Option<u32> {
+    let number = window.windowNumber();
+    WINDOWS.with_borrow(|windows| windows.iter().find(|(_, w)| w.window.windowNumber() == number).map(|(h, _)| *h))
+}
+
 /// Client coordinates (guest pixels) of a mouse event in `hwnd`.
 fn client_point(hwnd: u32, event: &NSEvent) -> Option<(f64, f64)> {
     WINDOWS.with_borrow(|windows| {
@@ -357,6 +363,17 @@ fn focus_changed(hwnd: u32, active: bool) {
         DispatchQueue::main().exec_async(move || {
             let key = WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| w.window.isKeyWindow()));
             if key == Some(false) {
+                // The game may pause while it is in the background; say why.
+                let app = NSApplication::sharedApplication(mtm());
+                let other = app.keyWindow().and_then(|k| window_of_ns(&k));
+                println!(
+                    "xiii-recomp: window {hwnd:#x} lost the keyboard focus ({})",
+                    match other {
+                        _ if !app.isActive() => "another application is active".to_string(),
+                        Some(h) => format!("window {h:#x} has it"),
+                        None => "no window has it".to_string(),
+                    }
+                );
                 report_focus(hwnd, false);
             }
         });
@@ -721,6 +738,17 @@ pub fn set_clipboard_text(text: String) {
 
 pub fn presented_frames(hwnd: u32) -> u32 {
     on_main_sync(move |_| PRESENTED.with(|p| p.borrow().get(&hwnd).copied().unwrap_or(0)))
+}
+
+/// The guest window that receives keyboard input: the key window, or else
+/// the most recently created visible one.
+pub fn input_window() -> Option<u32> {
+    on_main_sync(|_| {
+        WINDOWS.with_borrow(|windows| {
+            let key = windows.iter().find(|(_, w)| w.window.isKeyWindow()).map(|(h, _)| *h);
+            key.or_else(|| windows.iter().filter(|(_, w)| w.window.isVisible()).map(|(h, _)| *h).max())
+        })
+    })
 }
 
 pub fn window_number(hwnd: u32) -> Option<i64> {

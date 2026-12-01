@@ -32,6 +32,7 @@
 
 pub mod display;
 pub mod keymap;
+pub mod script;
 pub mod surface;
 
 mod appkit;
@@ -130,6 +131,11 @@ pub fn drain_events() -> Vec<HostEvent> {
 /// guest's result when it returns.
 pub fn run(guest: impl FnOnce() -> i32 + Send + 'static) -> ! {
     appkit::run(guest)
+}
+
+/// The guest window keyboard input goes to (the key window).
+pub fn input_window() -> Option<u32> {
+    if is_active() { appkit::input_window() } else { None }
 }
 
 /// Creates, updates or hides the host window of a top-level guest window.

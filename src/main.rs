@@ -76,6 +76,10 @@ const USAGE: &str = "usage:
       --after <s>      when to take the screenshot (default 0)
       --then-exit      exit once the (single) screenshot is saved
       --exit-after <s> end the process after this many seconds
+      --input <s>:<action>,<action>...
+                       at <s> seconds, press keys (down, return, escape, a,
+                       f1...) or click (click@x;y, client coordinates) in
+                       the focused window; repeatable
       --no-sound       give the game the engine's -nosound switch: no audio
                        subsystem, no output device (--sound, the default,
                        undoes it); XIII_AUDIO=null keeps the audio
@@ -159,6 +163,10 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--no-sound" => session.no_sound = true,
             "--sound" => session.no_sound = false,
             "--exit-after" => session.exit_after = Some(seconds(iter.next())?),
+            "--input" => {
+                let spec = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+                session.input.push(host::script::parse(spec)?);
+            }
             "--trace" => options.trace.imports = true,
             "--trace-after" => {
                 options.trace.imports = true;
