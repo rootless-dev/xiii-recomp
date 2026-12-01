@@ -2,6 +2,7 @@ mod cpu;
 mod disc;
 mod extract;
 mod ishield;
+mod lift;
 mod pe;
 
 use std::path::Path;

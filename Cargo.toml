@@ -5,5 +5,14 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
 flate2 = "1.1.11"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel"] }
 md-5 = "0.11.0"
+
+[dev-dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel", "code_asm"] }

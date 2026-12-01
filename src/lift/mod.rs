@@ -1,0 +1,229 @@
+//! x86-32 to host translation of guest functions through Cranelift.
+//!
+//! One guest function (its bytes, entry address and basic blocks) becomes
+//! one host function with the ABI described in [`crate::cpu`]. Translation is
+//! generic over [`cranelift_module::Module`], so the same code can feed the
+//! in-process JIT ([`JitLifter`]) or an object file for an on-disk cache.
+//!
+//! Calls leave the translated function through symbols: direct calls to a
+//! known guest function call the symbol the [`Resolver`] names, everything
+//! else goes through the runtime helpers listed in [`helpers`].
+
+mod cfg;
+pub mod helpers;
+mod simd;
+mod translate;
+mod x87;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use anyhow::{Context as _, Result, anyhow};
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName};
+use cranelift_frontend::FunctionBuilderContext;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+
+use crate::cpu::GuestFn;
+
+/// A basic block of guest code: `[start, end)` in guest addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// A guest function: its entry point and its blocks, sorted by `start`.
+#[derive(Clone, Debug, Default)]
+pub struct Function {
+    pub entry: u32,
+    pub blocks: Vec<Block>,
+}
+
+/// Maps guest addresses to the host symbols that implement them.
+pub trait Resolver {
+    /// Symbol of the host function for the guest function entered at `guest`.
+    /// `None` sends calls to that address through the dispatch helper.
+    fn function_symbol(&self, guest: u32) -> Option<String>;
+
+    /// Symbol to call for an indirect `call`/`jmp` through the 4-byte slot at
+    /// guest address `slot`, when the slot's content is fixed (an import
+    /// address table entry). `None` loads the slot and dispatches at run time.
+    fn import_symbol(&self, slot: u32) -> Option<String> {
+        let _ = slot;
+        None
+    }
+}
+
+/// A resolver that knows no symbols: every call goes through dispatch.
+pub struct NoResolver;
+
+impl Resolver for NoResolver {
+    fn function_symbol(&self, _guest: u32) -> Option<String> {
+        None
+    }
+}
+
+/// A resolver backed by a map of guest entry points to symbols.
+#[derive(Default)]
+pub struct MapResolver {
+    pub functions: HashMap<u32, String>,
+    pub imports: HashMap<u32, String>,
+}
+
+impl Resolver for MapResolver {
+    fn function_symbol(&self, guest: u32) -> Option<String> {
+        self.functions.get(&guest).cloned()
+    }
+
+    fn import_symbol(&self, slot: u32) -> Option<String> {
+        self.imports.get(&slot).cloned()
+    }
+}
+
+/// Conventional symbol name of the recompiled function entered at `guest`.
+pub fn guest_symbol(guest: u32) -> String {
+    format!("guest_{guest:08x}")
+}
+
+/// Everything the lifter needs to translate one function.
+pub struct LiftInput<'a> {
+    pub function: &'a Function,
+    /// Guest bytes; `code[0]` lives at guest address `code_base`.
+    pub code: &'a [u8],
+    pub code_base: u32,
+    /// Switch jump tables: address of the indirect `jmp` to the targets of
+    /// its table, in table order (entry `i` is the target for index `i`).
+    pub switch_tables: &'a HashMap<u32, Vec<u32>>,
+}
+
+/// What happened while translating one function.
+#[derive(Clone, Debug, Default)]
+pub struct LiftReport {
+    /// Guest instructions translated (including trapped ones).
+    pub instructions: usize,
+    /// Host basic blocks created for guest basic blocks.
+    pub blocks: usize,
+    /// Address and mnemonic of every instruction lifted as a call to the
+    /// `unimplemented_instruction` helper.
+    pub unimplemented: Vec<(u32, String)>,
+    /// Addresses where decoding failed; execution there calls the same helper.
+    pub invalid: Vec<u32>,
+}
+
+impl LiftReport {
+    pub fn is_clean(&self) -> bool {
+        self.unimplemented.is_empty() && self.invalid.is_empty()
+    }
+}
+
+/// Signature of every recompiled function: `extern "C" fn(cpu: *mut Cpu)`.
+pub fn guest_signature<M: Module>(module: &M) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(module.target_config().pointer_type()));
+    sig
+}
+
+/// Translates `input` into `ctx.func`. The caller defines it in the module.
+pub fn translate<M: Module>(
+    module: &mut M,
+    ctx: &mut Context,
+    fctx: &mut FunctionBuilderContext,
+    input: &LiftInput,
+    resolver: &dyn Resolver,
+) -> Result<LiftReport> {
+    let cfg = cfg::Cfg::build(input)?;
+    ctx.func.signature = guest_signature(module);
+    translate::translate(module, &mut ctx.func, fctx, &cfg, input, resolver)
+}
+
+/// A function produced by [`lift_into`].
+#[derive(Clone, Debug)]
+pub struct Lifted {
+    pub id: FuncId,
+    pub report: LiftReport,
+    /// Bytes of host machine code.
+    pub code_size: u32,
+}
+
+/// Declares `name` as an exported function of `module`, translates `input`
+/// and defines the function body.
+pub fn lift_into<M: Module>(
+    module: &mut M,
+    ctx: &mut Context,
+    fctx: &mut FunctionBuilderContext,
+    input: &LiftInput,
+    resolver: &dyn Resolver,
+    name: &str,
+) -> Result<Lifted> {
+    let sig = guest_signature(module);
+    let id = module.declare_function(name, Linkage::Export, &sig)?;
+    module.clear_context(ctx);
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let report = translate(module, ctx, fctx, input, resolver)?;
+    module
+        .define_function(id, ctx)
+        .map_err(|e| anyhow!("{name}: {e:?}"))?;
+    let code_size = ctx.compiled_code().map_or(0, |c| c.code_info().total_size);
+    module.clear_context(ctx);
+    Ok(Lifted { id, report, code_size })
+}
+
+/// Cranelift flags used for host code.
+pub const OPT_FLAGS: &[(&str, &str)] = &[("opt_level", "speed")];
+
+/// Lifts guest functions into executable memory of this process.
+pub struct JitLifter {
+    module: JITModule,
+    ctx: Context,
+    fctx: FunctionBuilderContext,
+}
+
+impl JitLifter {
+    /// A JIT whose helper symbols are the defaults of [`helpers`].
+    pub fn new() -> Result<Self> {
+        Self::with_symbols(&[])
+    }
+
+    /// A JIT with the default helpers, where `overrides` replace or add
+    /// symbols (for example the runtime's own dispatch).
+    pub fn with_symbols(overrides: &[(&str, *const u8)]) -> Result<Self> {
+        let mut builder = JITBuilder::with_flags(OPT_FLAGS, cranelift_module::default_libcall_names())
+            .context("creating the JIT")?;
+        for (name, ptr) in helpers::default_symbols() {
+            builder.symbol(name, ptr);
+        }
+        for &(name, ptr) in overrides {
+            builder.symbol(name, ptr);
+        }
+        let module = JITModule::new(builder);
+        let ctx = module.make_context();
+        Ok(JitLifter { module, ctx, fctx: FunctionBuilderContext::new() })
+    }
+
+    /// Translates and compiles one function under `name`.
+    pub fn lift(&mut self, input: &LiftInput, resolver: &dyn Resolver, name: &str) -> Result<Lifted> {
+        lift_into(&mut self.module, &mut self.ctx, &mut self.fctx, input, resolver, name)
+    }
+
+    /// Makes every function lifted so far callable. Symbols referenced but
+    /// not defined are resolved here, so define all callees first.
+    pub fn finalize(&mut self) -> Result<()> {
+        self.module.finalize_definitions().map_err(|e| anyhow!("{e:?}"))
+    }
+
+    /// Host entry point of a finalized function.
+    pub fn function(&self, id: FuncId) -> GuestFn {
+        let ptr = self.module.get_finalized_function(id);
+        // SAFETY: every function in this module was declared with the
+        // guest signature, which is `extern "C" fn(*mut Cpu)`.
+        unsafe { std::mem::transmute::<*const u8, GuestFn>(ptr) }
+    }
+
+    pub fn module(&mut self) -> &mut JITModule {
+        &mut self.module
+    }
+}
