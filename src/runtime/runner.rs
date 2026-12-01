@@ -239,9 +239,14 @@ pub fn start(runtime: &Arc<Runtime>) {
             fatal(format_args!("cannot start a guest thread: {error}"));
         }
     }));
+    // `LoadLibrary` of a DLL first initializes the game DLLs it imports,
+    // as the Windows loader does; until then their C runtime (heap, TLS)
+    // is not set up.
     runtime.process.set_module_initializer(Box::new(move |cpu, base| {
         if let Some(runtime) = weak.upgrade() {
-            initialize(&runtime, cpu, base);
+            for module in init_order_from(&runtime.process, base) {
+                initialize(&runtime, cpu, module);
+            }
         }
     }));
 }
@@ -272,10 +277,17 @@ fn initialize(runtime: &Runtime, cpu: &mut Cpu, base: u32) -> bool {
 
 /// Game DLLs the executable loads statically, dependencies first.
 fn static_init_order(process: &Process) -> Vec<u32> {
+    let exe = process.loader.read().unwrap().exe().map(|m| m.base);
+    exe.map_or_else(Vec::new, |base| init_order_from(process, base))
+}
+
+/// The game DLL at `root` and every game DLL it imports, directly or
+/// not, dependencies first: what Windows initializes when it loads `root`.
+pub fn init_order_from(process: &Process, root: u32) -> Vec<u32> {
     let loader = process.loader.read().unwrap();
-    let Some(exe) = loader.exe() else { return Vec::new() };
+    let Some(root) = loader.module_by_base(root) else { return Vec::new() };
     let mut reachable = HashSet::new();
-    let mut work = vec![exe.name.clone()];
+    let mut work = vec![root.name.clone()];
     while let Some(name) = work.pop() {
         let Some(m) = loader.module_by_name(&name) else { continue };
         if m.host || !reachable.insert(normalize_dll(&m.name)) {
@@ -352,6 +364,31 @@ fn guest_thread(runtime: Arc<Runtime>, mut cpu: Box<Cpu>, entry: u32) {
         code
     });
     runtime.process.thread_exited(id, code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WinDrv.dll is loaded at run time by the engine; Bink's DLL, which
+    /// only WinDrv imports, has to be initialized with it.
+    #[test]
+    fn loading_a_dll_initializes_the_dlls_it_imports_first() {
+        let Some(dir) = std::env::var_os("XIII_GAME_DIR") else {
+            eprintln!("XIII_GAME_DIR not set, skipping");
+            return;
+        };
+        let process = Process::new(ProcessConfig::new(Path::new(&dir))).unwrap();
+        process.load_modules(GAME_MODULES).unwrap();
+        let base = |name: &str| process.loader.read().unwrap().module_by_name(name).unwrap().base;
+        let at_start = static_init_order(&process);
+        assert!(!at_start.contains(&base("binkw32.dll")), "XIII.exe does not import Bink");
+        let order = init_order_from(&process, base("WinDrv.dll"));
+        let pos = |name: &str| order.iter().position(|&b| b == base(name));
+        assert_eq!(order.last(), Some(&base("WinDrv.dll")));
+        assert!(pos("binkw32.dll").unwrap() < pos("WinDrv.dll").unwrap());
+        assert!(pos("Core.dll").unwrap() < pos("Engine.dll").unwrap());
+    }
 }
 
 /// `DllMain(DLL_THREAD_ATTACH/DETACH)` for every initialized DLL that did
