@@ -308,6 +308,24 @@ fn mmx_arithmetic_and_saturation() {
 }
 
 #[test]
+fn pmaddwd_sums_signed_products_in_pairs() {
+    let mut m = Machine::new();
+    set_u16x4(&mut m, 0, [3, 0xfffe, 0x8000, 0x8000]);
+    set_u16x4(&mut m, 1, [1000, 7, 0x8000, 0x8000]);
+    m.run(|a| {
+        a.movq(mm2, mm0)?;
+        a.pmaddwd(mm2, mm1)?;
+        a.emms()?;
+        a.ret()
+    });
+    let low = m.cpu.mm[2] as u32;
+    let high = (m.cpu.mm[2] >> 32) as u32;
+    assert_eq!(low, (3 * 1000 - 2 * 7) as u32);
+    // Both products are 0x4000_0000; their sum wraps to 0x8000_0000.
+    assert_eq!(high, 0x8000_0000);
+}
+
+#[test]
 fn mmx_shifts_unpacks_packs_and_moves() {
     let mut m = Machine::new();
     m.cpu.mm[0] = 0x8877_6655_4433_2211;

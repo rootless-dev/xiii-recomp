@@ -617,6 +617,20 @@ impl<'a, M: Module> Tr<'a, M> {
                 let v = self.shuffle_lanes(pl, ph, 2, &[0, 2, 4, 6, 8, 10, 12, 14]);
                 self.vput(ins, 0, v, mmx);
             }
+            X::Pmaddwd => {
+                // Signed 16-bit products, adjacent pairs summed into 32-bit
+                // lanes (wrapping, as 0x8000 * 0x8000 * 2 does on x86).
+                let a = self.vget(ins, 0, I16X8, mmx);
+                let b = self.vget(ins, 1, I16X8, mmx);
+                let al = self.b.ins().swiden_low(a);
+                let ah = self.b.ins().swiden_high(a);
+                let bl = self.b.ins().swiden_low(b);
+                let bh = self.b.ins().swiden_high(b);
+                let pl = self.b.ins().imul(al, bl);
+                let ph = self.b.ins().imul(ah, bh);
+                let v = self.b.ins().iadd_pairwise(pl, ph);
+                self.vput(ins, 0, v, mmx);
+            }
             X::Psllw | X::Pslld | X::Psllq | X::Psrlw | X::Psrld | X::Psrlq | X::Psraw | X::Psrad => {
                 let ty = Self::int_lane(m);
                 let bits = ty.lane_bits();
