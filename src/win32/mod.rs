@@ -22,11 +22,17 @@ pub mod thread;
 pub mod trap;
 
 pub mod com;
+pub mod dinput8;
+pub mod gdi32;
 pub mod guest_call;
+pub mod ui;
+pub mod user32;
 
 mod advapi32;
 mod kernel32;
+mod mmtimer;
 mod ole32;
+mod shell;
 mod shlwapi;
 mod winmm;
 
@@ -66,6 +72,11 @@ fn register_all(table: &mut HostTable) {
     winmm::register(table);
     shlwapi::register(table);
     ole32::register(table);
+    user32::register(table);
+    gdi32::register(table);
+    dinput8::register(table);
+    shell::register(table);
+    mmtimer::register(table);
     #[cfg(test)]
     com::tests::register(table);
 }
@@ -178,6 +189,8 @@ pub struct Process {
     self_ref: Weak<Process>,
     /// Runs guest function pointers called from the host (see `guest_call`).
     guest_invoker: RwLock<Option<Arc<dyn guest_call::GuestInvoker>>>,
+    /// Windows, messages, GDI and input.
+    pub ui: ui::UiState,
     /// Host-implemented COM objects.
     pub com: com::ComRegistry,
 }
@@ -235,6 +248,7 @@ impl Process {
             thread_starter: Mutex::new(None),
             self_ref: weak.clone(),
             guest_invoker: RwLock::new(None),
+            ui: ui::UiState::default(),
             com: com::ComRegistry::default(),
         }))
     }
@@ -381,6 +395,9 @@ impl Process {
             state.exit_code = code;
         }
         self.sync_cv.notify_all();
+        drop(threads);
+        drop(_guard);
+        user32::window::thread_exited(self, id);
     }
 
     pub fn host_fn_at(&self, addr: u32) -> Option<GuestFn> {
