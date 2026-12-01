@@ -102,38 +102,19 @@ pub const C1_DEFINED: u16 = 0x0200;
 /// `CT_CTYPE1` classification of one UTF-16 unit.
 pub fn ctype1(unit: u16) -> u16 {
     let Some(c) = char::from_u32(u32::from(unit)) else { return 0 };
-    let mut t = 0;
-    if c.is_uppercase() {
-        t |= C1_UPPER;
-    }
-    if c.is_lowercase() {
-        t |= C1_LOWER;
-    }
-    if c.is_ascii_digit() {
-        t |= C1_DIGIT;
-    }
-    if c.is_whitespace() {
-        t |= C1_SPACE;
-    }
-    if c == ' ' || c == '\t' || c == '\u{a0}' {
-        t |= C1_BLANK;
-    }
-    if c.is_control() {
-        t |= C1_CNTRL;
-    }
-    if c.is_ascii_hexdigit() {
-        t |= C1_XDIGIT;
-    }
-    if c.is_alphabetic() {
-        t |= C1_ALPHA;
-    }
-    if !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && unit != 0 {
-        t |= C1_PUNCT;
-    }
-    if unit != 0xFFFF {
-        t |= C1_DEFINED;
-    }
-    t
+    let classes: [(u16, bool); 10] = [
+        (C1_UPPER, c.is_uppercase()),
+        (C1_LOWER, c.is_lowercase()),
+        (C1_DIGIT, c.is_ascii_digit()),
+        (C1_SPACE, c.is_whitespace()),
+        (C1_BLANK, matches!(c, ' ' | '\t' | '\u{a0}')),
+        (C1_CNTRL, c.is_control()),
+        (C1_XDIGIT, c.is_ascii_hexdigit()),
+        (C1_ALPHA, c.is_alphabetic()),
+        (C1_PUNCT, !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()),
+        (C1_DEFINED, unit != 0xFFFF),
+    ];
+    classes.iter().filter(|(_, member)| *member).fold(0, |t, (flag, _)| t | flag)
 }
 
 /// Single-unit case mapping (characters whose mapping expands are kept).

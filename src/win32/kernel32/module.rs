@@ -11,7 +11,8 @@ use super::{ERROR_RESOURCE_DATA_NOT_FOUND, ERROR_RESOURCE_NAME_NOT_FOUND, ERROR_
 use crate::mem::{Fault, GuestMemory};
 use crate::pe::ImportSymbol;
 use crate::win32::abi::{Ctx, stdcall};
-use crate::win32::table::{HostTable, normalize_dll};
+use crate::import_names::normalize_dll;
+use crate::win32::table::HostTable;
 
 pub fn register(t: &mut HostTable) {
     let k = "kernel32";
@@ -205,38 +206,45 @@ fn find_entry(mem: &GuestMemory, root: u32, dir: u32, id: &ResId) -> Result<Opti
     Ok(None)
 }
 
+/// Guest address of a mapped module's resource directory, if it has one.
+fn resource_root(mem: &GuestMemory, base: u32) -> Result<Option<u32>, Fault> {
+    let opt = base + mem.read_u32(base + 0x3c)? + 24;
+    let directories = mem.read_u32(opt + 92)?;
+    let rva = if directories > 2 { mem.read_u32(opt + 96 + 2 * 8)? } else { 0 };
+    Ok((rva != 0).then_some(base + rva))
+}
+
+/// The data entry under a name entry: the entry itself when it is a leaf,
+/// otherwise the first language below it.
+fn first_language(mem: &GuestMemory, root: u32, entry: u32) -> Result<Option<u32>, Fault> {
+    if entry & 0x8000_0000 == 0 {
+        return Ok(Some(root + entry));
+    }
+    let dir = root + (entry & 0x7FFF_FFFF);
+    let count = u32::from(mem.read_u16(dir + 12)?) + u32::from(mem.read_u16(dir + 14)?);
+    if count == 0 {
+        return Ok(None);
+    }
+    let leaf = mem.read_u32(dir + 16 + 4)?;
+    Ok(Some(root + (leaf & 0x7FFF_FFFF)))
+}
+
 /// Guest address of the `IMAGE_RESOURCE_DATA_ENTRY` for (type, name).
 fn find_resource(ctx: &mut Ctx, module: u32, name: u32, kind: u32, enc: Enc) -> Result<u32, Fault> {
     let Some(base) = module_base(ctx, module) else { return Ok(ctx.fail(ERROR_INVALID_HANDLE, 0)) };
     let mem = ctx.mem();
-    let pe = base + mem.read_u32(base + 0x3c)?;
-    let opt = pe + 24;
-    let directories = mem.read_u32(opt + 92)?;
-    let rva = if directories > 2 { mem.read_u32(opt + 96 + 2 * 8)? } else { 0 };
-    if rva == 0 {
-        return Ok(ctx.fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0));
-    }
-    let root = base + rva;
+    let Some(root) = resource_root(mem, base)? else { return Ok(ctx.fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0)) };
     let kind = res_id(mem, kind, enc)?;
     let name = res_id(mem, name, enc)?;
     let Some(types) = find_entry(mem, root, root, &kind)? else {
         return Ok(ctx.fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0));
     };
     let names_dir = root + (types & 0x7FFF_FFFF);
-    let Some(langs) = find_entry(mem, root, names_dir, &name)? else {
-        return Ok(ctx.fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0));
+    let found = match find_entry(mem, root, names_dir, &name)? {
+        Some(langs) => first_language(mem, root, langs)?,
+        None => None,
     };
-    if langs & 0x8000_0000 == 0 {
-        return Ok(root + langs);
-    }
-    // Take the first language.
-    let lang_dir = root + (langs & 0x7FFF_FFFF);
-    let count = u32::from(mem.read_u16(lang_dir + 12)?) + u32::from(mem.read_u16(lang_dir + 14)?);
-    if count == 0 {
-        return Ok(ctx.fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0));
-    }
-    let leaf = mem.read_u32(lang_dir + 16 + 4)?;
-    Ok(root + (leaf & 0x7FFF_FFFF))
+    Ok(found.unwrap_or_else(|| ctx.fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0)))
 }
 
 fn find_resource_a(ctx: &mut Ctx, module: u32, name: u32, kind: u32) -> Result<u32, Fault> {

@@ -1,6 +1,7 @@
 mod cpu;
 mod disc;
 mod extract;
+mod import_names;
 mod inventory;
 mod ishield;
 mod loader;

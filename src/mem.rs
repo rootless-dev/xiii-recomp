@@ -655,9 +655,7 @@ impl Table {
     fn reserve(&mut self, base: u32, len: u32, protect: u32, kind: u32) {
         let reserved = Page::new(base, 0, protect, STATE_RESERVED, kind);
         let first = page_index(base);
-        for i in first..first + (len / GUEST_PAGE) as usize {
-            self.pages[i] = reserved;
-        }
+        self.pages[first..first + (len / GUEST_PAGE) as usize].fill(reserved);
         self.mark_granules(base, len, true);
     }
 

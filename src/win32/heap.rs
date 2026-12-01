@@ -107,52 +107,45 @@ impl Heap {
     pub fn realloc(&mut self, mem: &GuestMemory, addr: u32, size: u32, flags: u32) -> Option<u32> {
         let block = *self.used.get(&addr)?;
         let needed = size.max(1).checked_add(ALIGN - 1)? & !(ALIGN - 1);
-        let zero = (flags | self.flags) & HEAP_ZERO_MEMORY != 0;
-        let zero_tail = |mem: &GuestMemory| {
-            if zero && size > block.requested {
-                mem.fill(addr + block.requested, size - block.requested, 0).ok()
-            } else {
-                Some(())
+        let result = if self.resize_in_place(addr, block, needed, size) {
+            addr
+        } else {
+            if flags & HEAP_REALLOC_IN_PLACE_ONLY != 0 {
+                return None;
+            }
+            let new = self.alloc(mem, size, flags & !HEAP_ZERO_MEMORY)?;
+            let data = mem.read_bytes(addr, block.requested.min(size)).ok()?;
+            mem.write_bytes(new, &data).ok()?;
+            self.free(mem, addr);
+            new
+        };
+        if (flags | self.flags) & HEAP_ZERO_MEMORY != 0 && size > block.requested {
+            mem.fill(result + block.requested, size - block.requested, 0).ok()?;
+        }
+        Some(result)
+    }
+
+    /// Shrinks the block, or grows it into the free range right after it.
+    /// Returns false when the block has to move.
+    fn resize_in_place(&mut self, addr: u32, block: Block, needed: u32, size: u32) -> bool {
+        let available = if needed <= block.size {
+            block.size
+        } else {
+            let next = addr + block.size;
+            match self.free_by_addr.get(&next) {
+                Some(&next_size) if !block.large && block.size + next_size >= needed => {
+                    self.remove_free(next, next_size);
+                    block.size + next_size
+                }
+                _ => return false,
             }
         };
-        if needed <= block.size {
-            if !block.large && block.size - needed >= 16 {
-                self.release(addr + needed, block.size - needed);
-                self.used.insert(addr, Block { size: needed, requested: size, large: false });
-            } else {
-                self.used.insert(addr, Block { requested: size, ..block });
-            }
-            zero_tail(mem)?;
-            return Some(addr);
+        let kept = if block.large || available - needed < 16 { available } else { needed };
+        if kept < available {
+            self.release(addr + kept, available - kept);
         }
-        if !block.large {
-            let next = addr + block.size;
-            if let Some(&next_size) = self.free_by_addr.get(&next)
-                && block.size + next_size >= needed
-            {
-                self.remove_free(next, next_size);
-                let total = block.size + next_size;
-                if total - needed >= 16 {
-                    self.insert_free(addr + needed, total - needed);
-                    self.used.insert(addr, Block { size: needed, requested: size, large: false });
-                } else {
-                    self.used.insert(addr, Block { size: total, requested: size, large: false });
-                }
-                zero_tail(mem)?;
-                return Some(addr);
-            }
-        }
-        if flags & HEAP_REALLOC_IN_PLACE_ONLY != 0 {
-            return None;
-        }
-        let new = self.alloc(mem, size, flags & !HEAP_ZERO_MEMORY)?;
-        let data = mem.read_bytes(addr, block.requested.min(size)).ok()?;
-        mem.write_bytes(new, &data).ok()?;
-        if zero && size > block.requested {
-            mem.fill(new + block.requested, size - block.requested, 0).ok()?;
-        }
-        self.free(mem, addr);
-        Some(new)
+        self.used.insert(addr, Block { size: kept, requested: size, large: block.large });
+        true
     }
 
     /// Size of the largest free block (`HeapCompact`).

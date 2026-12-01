@@ -25,8 +25,17 @@ use crate::mem::{
     PAGE_READONLY, PAGE_READWRITE,
 };
 use crate::pe::{Export, Image, Import, ImportSymbol};
-use crate::win32::table::{HostTable, normalize_dll, symbol_key};
-use crate::win32::trap::missing_import;
+use crate::import_names::{normalize_dll, symbol_key};
+
+/// The host side the loader binds system DLL imports to.
+pub trait HostImports: Send + Sync {
+    /// The host function implementing `dll!symbol` (`dll` normalized).
+    fn implementation(&self, dll: &str, symbol: &str) -> Option<GuestFn>;
+    /// A function that reports `dll!symbol` as unimplemented and stops.
+    fn unimplemented(&self, dll: &str, symbol: &str) -> GuestFn;
+    /// Normalized names of the DLLs with at least one implementation.
+    fn dlls(&self) -> BTreeSet<String>;
+}
 
 /// Every module shipped on the discs that runs as recompiled guest code.
 pub const GAME_MODULES: &[&str] = &[
@@ -118,14 +127,14 @@ pub struct Loader {
     by_name: HashMap<String, usize>,
     stubs: Vec<Stub>,
     stub_by_key: HashMap<(String, String), u32>,
-    table: &'static HostTable,
+    table: &'static dyn HostImports,
     known_host_dlls: BTreeSet<String>,
     host_module_count: u32,
 }
 
 impl Loader {
     /// Reserves the guest range for host pseudo-modules and stubs.
-    pub fn new(mem: &GuestMemory, table: &'static HostTable) -> Result<Self> {
+    pub fn new(mem: &GuestMemory, table: &'static dyn HostImports) -> Result<Self> {
         let span = STUBS_BASE + STUBS_SIZE - HOST_MODULES_BASE;
         mem.alloc(HOST_MODULES_BASE, span, MEM_RESERVE, PAGE_READONLY)
             .map_err(|e| anyhow::anyhow!("cannot reserve host stub range (error {e})"))?;
@@ -303,7 +312,7 @@ impl Loader {
             return Some(module.base + export.rva);
         }
         let name = symbol_key(dll, symbol);
-        if !trap_missing && self.table.get(&key, &name).is_none() {
+        if !trap_missing && self.table.implementation(&key, &name).is_none() {
             return None;
         }
         // A DLL a game module links against is loaded in the process.
@@ -325,9 +334,9 @@ impl Loader {
             mem.alloc(addr, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ).expect("commit stub page");
             mem.poke_bytes(addr, &[STUB_FILL; 0x1000]).expect("fill stub page");
         }
-        let (func, implemented) = match self.table.get(dll, symbol) {
-            Some(f) => (f.func, true),
-            None => (missing_import(&format!("{dll}.dll"), symbol), false),
+        let (func, implemented) = match self.table.implementation(dll, symbol) {
+            Some(func) => (func, true),
+            None => (self.table.unimplemented(dll, symbol), false),
         };
         self.stubs.push(Stub { dll: dll.to_string(), symbol: symbol.to_string(), func, implemented });
         self.stub_by_key.insert(key, addr);
@@ -340,7 +349,7 @@ impl Loader {
     }
 
     pub fn stub_at(&self, addr: u32) -> Option<&Stub> {
-        if addr < STUBS_BASE || (addr - STUBS_BASE) % STUB_SIZE != 0 {
+        if addr < STUBS_BASE || !(addr - STUBS_BASE).is_multiple_of(STUB_SIZE) {
             return None;
         }
         self.stubs.get(((addr - STUBS_BASE) / STUB_SIZE) as usize)
@@ -589,7 +598,7 @@ mod tests {
     use super::*;
     use crate::pe::Section;
 
-    fn table() -> &'static HostTable {
+    fn table() -> &'static crate::win32::table::HostTable {
         crate::win32::host_table()
     }
 

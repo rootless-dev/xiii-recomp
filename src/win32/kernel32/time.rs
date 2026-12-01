@@ -114,7 +114,7 @@ impl SystemTime {
         })
     }
 
-    pub fn to_file_time(&self) -> Option<u64> {
+    pub fn to_file_time(self) -> Option<u64> {
         let valid = (1601..=30827).contains(&self.year)
             && (1..=12).contains(&self.month)
             && self.day >= 1

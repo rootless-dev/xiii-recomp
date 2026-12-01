@@ -409,75 +409,91 @@ fn is_dbcs_lead_byte(_ctx: &mut Ctx, _byte: u32) -> bool {
     false
 }
 
-/// Expands a Windows date/time picture string.
-fn format_picture(picture: &str, t: &SystemTime, flags: u32) -> String {
+/// A piece of a date/time picture string.
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Literal(String),
+    /// A field letter and how many times it is repeated (`yyyy` is 4).
+    Field(char, usize),
+}
+
+const FIELD_LETTERS: &str = "hHmstdMyg";
+
+/// Splits a picture into fields and literal text (quoted or not).
+fn tokenize(picture: &str) -> Vec<Token> {
     let chars: Vec<char> = picture.chars().collect();
-    let mut out = String::new();
+    let mut tokens = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' {
-            i += 1;
-            while i < chars.len() && chars[i] != '\'' {
-                out.push(chars[i]);
-                i += 1;
-            }
-            i += 1;
+            let end = chars[i + 1..].iter().position(|&x| x == '\'').map_or(chars.len(), |p| i + 1 + p);
+            tokens.push(Token::Literal(chars[i + 1..end].iter().collect()));
+            i = end + 1;
             continue;
         }
-        let mut n = 1;
-        while i + n < chars.len() && chars[i + n] == c {
-            n += 1;
+        let run = chars[i..].iter().take_while(|&&x| x == c).count();
+        if FIELD_LETTERS.contains(c) {
+            tokens.push(Token::Field(c, run));
+        } else {
+            tokens.push(Token::Literal(c.to_string().repeat(run)));
         }
-        let hour12 = match t.hour % 12 {
-            0 => 12,
-            h => h,
+        i += run;
+    }
+    tokens
+}
+
+/// Text of a time field, or `None` when the flags remove it.
+fn time_field(c: char, n: usize, t: &SystemTime, flags: u32) -> Option<String> {
+    let force24 = flags & TIME_FORCE24HOURFORMAT != 0;
+    match c {
+        'h' if !force24 => Some(pad(if t.hour % 12 == 0 { 12 } else { t.hour % 12 }, n)),
+        'h' | 'H' => Some(pad(t.hour, n)),
+        'm' if flags & TIME_NOMINUTESORSECONDS == 0 => Some(pad(t.minute, n)),
+        's' if flags & (TIME_NOSECONDS | TIME_NOMINUTESORSECONDS) == 0 => Some(pad(t.second, n)),
+        't' if flags & TIME_NOTIMEMARKER == 0 && !force24 => {
+            let marker = if t.hour < 12 { "AM" } else { "PM" };
+            Some(marker[..n.min(2)].to_string())
+        }
+        _ => None,
+    }
+}
+
+fn date_field(c: char, n: usize, t: &SystemTime) -> String {
+    let day = DAYS[(t.day_of_week as usize + 6) % 7];
+    let month = MONTHS[(t.month.clamp(1, 12) - 1) as usize];
+    match (c, n) {
+        ('d', 1 | 2) => pad(t.day, n),
+        ('d', 3) => day[..3].to_string(),
+        ('d', _) => day.to_string(),
+        ('M', 1 | 2) => pad(t.month, n),
+        ('M', 3) => month[..3].to_string(),
+        ('M', _) => month.to_string(),
+        ('y', 1) => (t.year % 100).to_string(),
+        ('y', 2) => format!("{:02}", t.year % 100),
+        ('y', _) => t.year.to_string(),
+        _ => "A.D.".to_string(),
+    }
+}
+
+/// Expands a Windows date/time picture string.
+fn format_picture(picture: &str, t: &SystemTime, flags: u32) -> String {
+    let mut out = String::new();
+    for token in tokenize(picture) {
+        let text = match token {
+            Token::Literal(text) => Some(text),
+            Token::Field(c @ ('d' | 'M' | 'y' | 'g'), n) => Some(date_field(c, n, t)),
+            Token::Field(c, n) => time_field(c, n, t, flags),
         };
-        let force24 = flags & TIME_FORCE24HOURFORMAT != 0;
-        match c {
-            'h' if force24 => out.push_str(&pad(t.hour, n)),
-            'h' => out.push_str(&pad(hour12, n)),
-            'H' => out.push_str(&pad(t.hour, n)),
-            'm' if flags & (TIME_NOMINUTESORSECONDS) == 0 => out.push_str(&pad(t.minute, n)),
-            's' if flags & (TIME_NOSECONDS | TIME_NOMINUTESORSECONDS) == 0 => out.push_str(&pad(t.second, n)),
-            'm' | 's' => {
-                // Drop the separator that precedes a removed field.
-                if out.ends_with(':') {
+        match text {
+            Some(text) => out.push_str(&text),
+            // A removed field takes the separator before it along.
+            None => {
+                if out.ends_with([':', ' ']) {
                     out.pop();
-                }
-            }
-            't' if flags & TIME_NOTIMEMARKER == 0 && !force24 => {
-                let marker = if t.hour < 12 { "AM" } else { "PM" };
-                out.push_str(if n == 1 { &marker[..1] } else { marker });
-            }
-            't' => {
-                if out.ends_with(' ') {
-                    out.pop();
-                }
-            }
-            'd' => match n {
-                1 | 2 => out.push_str(&pad(t.day, n)),
-                3 => out.push_str(&DAYS[(t.day_of_week as usize + 6) % 7][..3]),
-                _ => out.push_str(DAYS[(t.day_of_week as usize + 6) % 7]),
-            },
-            'M' => match n {
-                1 | 2 => out.push_str(&pad(t.month, n)),
-                3 => out.push_str(&MONTHS[(t.month.clamp(1, 12) - 1) as usize][..3]),
-                _ => out.push_str(MONTHS[(t.month.clamp(1, 12) - 1) as usize]),
-            },
-            'y' => match n {
-                1 => out.push_str(&(t.year % 100).to_string()),
-                2 => out.push_str(&format!("{:02}", t.year % 100)),
-                _ => out.push_str(&t.year.to_string()),
-            },
-            'g' => out.push_str("A.D."),
-            _ => {
-                for _ in 0..n {
-                    out.push(c);
                 }
             }
         }
-        i += n;
     }
     out
 }

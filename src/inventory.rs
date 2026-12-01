@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crate::loader::{GAME_MODULES, find_file_nocase};
 use crate::pe::{Image, ImportSymbol};
 use crate::win32::host_table;
-use crate::win32::table::{normalize_dll, symbol_key};
+use crate::import_names::{normalize_dll, symbol_key};
 
 #[derive(Default)]
 pub struct DllImports {

@@ -157,7 +157,7 @@ fn is_string(kind: u32) -> bool {
 
 /// Stored UTF-16 string data as the ANSI API returns it.
 fn to_ansi(data: &[u8]) -> Vec<u8> {
-    let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
     text::encode(text::CP_ACP, &units, b'?').0
 }
 
