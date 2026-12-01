@@ -54,6 +54,9 @@ pub struct Cpu {
     pub mxcsr: u32,
     pub mm: [u64; 8],
     pub xmm: [[u8; 16]; 8],
+    /// Host process state (`win32::Process`) that host imports run against;
+    /// null until the runtime attaches the CPU to a process.
+    pub process: *const std::ffi::c_void,
 }
 
 impl Cpu {
@@ -71,6 +74,7 @@ impl Cpu {
             mxcsr: 0x1f80,
             mm: [0; 8],
             xmm: [[0; 16]; 8],
+            process: std::ptr::null(),
         }
     }
 }
