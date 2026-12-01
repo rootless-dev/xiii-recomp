@@ -10,13 +10,14 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crate::cpu::{Cpu, ESP, GuestFn};
 use crate::import_names::normalize_dll;
 use crate::loader::GAME_MODULES;
+use crate::win32::guest_call::GuestInvoker;
 use crate::win32::table::{HostFn, HostTable};
 use crate::win32::trap::fatal;
 use crate::win32::{Process, ProcessConfig, thread};
 
 use super::pipeline::{self, Stats};
 use super::trace::Trace;
-use super::{Runtime, ThreadState, Unwind, Unwinding, begin_unwind, call_guest, fault, thread_state};
+use super::{Runtime, ThreadState, Unwind, Unwinding, begin_unwind, call_guest, call_pushed, fault, thread_state};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const DLL_THREAD_ATTACH: u32 = 2;
@@ -113,9 +114,9 @@ unsafe extern "C" fn exit_thread(cpu: *mut Cpu) {
     begin_unwind(cpu, Unwind::Exit { code });
 }
 
-/// Recompiles the game in `game_dir` and runs it. Returns the exit code
-/// when the main thread ends without `ExitProcess`.
-pub fn run(game_dir: &Path, options: &RunOptions) -> Result<i32> {
+/// Loads and recompiles the game in `game_dir` and installs the runtime's
+/// hooks in its process; [`run_main`] then runs it.
+pub fn prepare(game_dir: &Path, options: &RunOptions) -> Result<Arc<Runtime>> {
     let mut config = ProcessConfig::new(game_dir);
     config.args = options.args.clone();
     if let Some(dir) = &options.data_dir {
@@ -134,6 +135,13 @@ pub fn run(game_dir: &Path, options: &RunOptions) -> Result<i32> {
     println!("{}", stats.summary());
     let runtime = Arc::new(runtime);
     start(&runtime);
+    Ok(runtime)
+}
+
+/// Runs DLL initialization and the executable's entry point on a new host
+/// thread and waits for it. Returns the exit code when the main thread
+/// ends without `ExitProcess`.
+pub fn run_main(runtime: &Arc<Runtime>) -> Result<i32> {
     let main = runtime.clone();
     let handle = std::thread::Builder::new()
         .name("guest-main".into())
@@ -169,14 +177,49 @@ pub fn build(process: &Arc<Process>, options: &RunOptions) -> Result<(Runtime, S
         initialized: Mutex::new(Vec::new()),
         fakes,
         log: super::LogHook::new(process),
+        dynamic: super::dynamic::DynamicRegions::new(),
     };
     Ok((runtime, stats))
 }
 
-/// Installs fault handling, the thread starter and the DLL initializer.
+/// Runs guest function pointers that host imports call (window and dialog
+/// procedures, timer callbacks) as recompiled code.
+struct Invoker {
+    runtime: Weak<Runtime>,
+}
+
+const _: () = assert!(crate::win32::guest_call::HOST_RETURN_ADDRESS == super::HOST_RETURN);
+
+impl GuestInvoker for Invoker {
+    fn invoke(&self, cpu: &mut Cpu, addr: u32) {
+        if !cpu.thread.is_null() {
+            // SAFETY: the CPU runs guest code on this thread. A non-local
+            // transfer leaves the CPU to the transfer: the import that made
+            // the call sees it through `is_unwinding` and returns at once.
+            let _ = unsafe { call_pushed(cpu, addr) };
+            return;
+        }
+        // A host thread that is not a guest thread of the runtime (the
+        // multimedia timer thread) calls guest code: give it a thread state
+        // for the duration of the call.
+        let Some(runtime) = self.runtime.upgrade() else { return };
+        with_thread(&runtime, cpu, |cpu| {
+            // SAFETY: `with_thread` set the CPU up for this thread.
+            let result = unsafe { call_pushed(cpu, addr) };
+            if result.is_err() {
+                let code = exit_code(cpu, Err(Unwinding));
+                fatal(format_args!("guest callback {addr:#010x} ended its host thread (code {code:#x})"));
+            }
+        });
+    }
+}
+
+/// Installs fault handling, the thread starter, the DLL initializer and the
+/// guest invoker.
 pub fn start(runtime: &Arc<Runtime>) {
     fault::install();
     let weak: Weak<Runtime> = Arc::downgrade(runtime);
+    runtime.process.set_guest_invoker(Arc::new(Invoker { runtime: weak.clone() }));
     let starter = weak.clone();
     runtime.process.set_thread_starter(Box::new(move |_process, cpu, entry| {
         let Some(runtime) = starter.upgrade() else { return };
@@ -271,6 +314,7 @@ fn main_thread(runtime: Arc<Runtime>) -> Result<i32> {
     let mut cpu = process.main_thread()?;
     let order = static_init_order(&process);
     let entry = process.loader.read().unwrap().exe().map(|m| m.entry).ok_or_else(|| anyhow!("no executable loaded"))?;
+    let id = thread::teb_thread_id(&process.mem, cpu.fs_base);
     let code = with_thread(&runtime, &mut cpu, |cpu| -> Result<u32> {
         for base in order {
             if !initialize(&runtime, cpu, base) {
@@ -282,6 +326,7 @@ fn main_thread(runtime: Arc<Runtime>) -> Result<i32> {
         let result = unsafe { call_guest(cpu, entry, &[]) };
         Ok(exit_code(cpu, result))
     })?;
+    process.thread_exited(id, code);
     Ok(code as i32)
 }
 

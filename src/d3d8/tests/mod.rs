@@ -141,6 +141,92 @@ pub fn textured_quad(x0: f32, y0: f32, x1: f32, y1: f32, color: u32, s0: f32, t0
 pub const FVF_RHW_COLOR: u32 = fvf::XYZRHW | fvf::DIFFUSE;
 pub const FVF_RHW_COLOR_TEX1: u32 = fvf::XYZRHW | fvf::DIFFUSE | 0x100;
 
+/// `Present` finds the layer of its window through the layer source,
+/// sizes its drawables to the back buffer, and observers see the frame;
+/// once the source stops reporting the layer it is detached.
+#[test]
+fn present_uses_the_window_layer_and_notifies_observers() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use objc2::rc::Retained;
+    use objc2_quartz_core::CAMetalLayer;
+
+    const WINDOW: u32 = 0x7f7f_0001;
+    let gpu = Gpu::shared().expect("Metal device");
+    let env = TestEnv::new();
+    let params = PresentParameters {
+        back_buffer_width: 32,
+        back_buffer_height: 16,
+        back_buffer_format: fmt::X8R8G8B8,
+        back_buffer_count: 1,
+        swap_effect: SWAPEFFECT_DISCARD,
+        device_window: WINDOW,
+        windowed: 1,
+        ..Default::default()
+    };
+    let dev = Device::new(gpu, env.process.clone(), &params, WINDOW, CREATE_HARDWARE_VERTEXPROCESSING).expect("device");
+    let layer = CAMetalLayer::new();
+    let shown = Arc::new(AtomicUsize::new(Retained::as_ptr(&layer) as usize));
+    let source = shown.clone();
+    super::set_layer_source(Box::new(move |hwnd| {
+        let layer = source.load(Ordering::SeqCst);
+        (hwnd == WINDOW && layer != 0).then_some(layer as *mut std::ffi::c_void)
+    }));
+    let seen: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let record = seen.clone();
+    super::on_present(Box::new(move |device| {
+        if device.params().device_window == WINDOW {
+            let back = SurfaceRef::whole(device.back_buffer());
+            record.lock().unwrap().push(device.read_surface(&back)[0] & 0xff_ffff);
+        }
+    }));
+
+    assert_eq!(dev.clear(&[], CLEAR_TARGET, 0xff20_4060, 1.0, 0), D3D_OK);
+    assert_eq!(dev.present(), D3D_OK);
+    assert_eq!(*seen.lock().unwrap(), [0x20_4060]);
+    let size = layer.drawableSize();
+    assert_eq!((size.width, size.height), (32.0, 16.0), "drawables have the back buffer size");
+    assert!(super::layers().lock().unwrap().contains_key(&WINDOW));
+
+    shown.store(0, Ordering::SeqCst);
+    assert_eq!(dev.present(), D3D_OK);
+    assert!(!super::layers().lock().unwrap().contains_key(&WINDOW), "a layer the source no longer reports is detached");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    // A layer attached explicitly is not the source's to take away.
+    const ATTACHED: u32 = 0x7f7f_0003;
+    let params = PresentParameters { device_window: ATTACHED, ..params };
+    let other = Device::new(Gpu::shared().expect("Metal device"), env.process.clone(), &params, ATTACHED, 0).expect("device");
+    let own = CAMetalLayer::new();
+    assert!(unsafe { super::attach_layer(ATTACHED, Retained::as_ptr(&own) as *mut std::ffi::c_void) });
+    assert_eq!(other.present(), D3D_OK);
+    let kept = super::layers().lock().unwrap().contains_key(&ATTACHED);
+    super::detach_layer(ATTACHED);
+    assert!(kept, "the source does not detach a layer attached with attach_layer");
+    assert_eq!((own.drawableSize().width, own.drawableSize().height), (32.0, 16.0));
+}
+
+/// A device whose window has no layer presents nowhere: it leaves the
+/// layer of another window alone, even when that is the only layer.
+#[test]
+fn present_without_a_window_layer_does_not_touch_other_layers() {
+    use objc2::rc::Retained;
+    use objc2_core_foundation::CGSize;
+    use objc2_quartz_core::CAMetalLayer;
+
+    const OTHER: u32 = 0x7f7f_0002;
+    let layer = CAMetalLayer::new();
+    layer.setDrawableSize(CGSize { width: 40.0, height: 30.0 });
+    assert!(unsafe { super::attach_layer(OTHER, Retained::as_ptr(&layer) as *mut std::ffi::c_void) });
+    let h = Harness::new(4, 4, false);
+    assert_eq!(h.dev.clear(&[], CLEAR_TARGET, 0xff00_00ff, 1.0, 0), D3D_OK);
+    assert_eq!(h.dev.present(), D3D_OK);
+    let size = layer.drawableSize();
+    super::detach_layer(OTHER);
+    assert_eq!((size.width, size.height), (40.0, 30.0));
+}
+
 /// Asserts two colours match within `tol` per channel.
 #[track_caller]
 pub fn assert_near(actual: u32, expected: u32, tol: i32) {

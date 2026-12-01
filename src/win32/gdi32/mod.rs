@@ -1131,6 +1131,16 @@ fn get_device_caps(ctx: &mut Ctx, _hdc: u32, index: u32) -> i32 {
     }
 }
 
+/// The display's gamma ramp as `SetDeviceGammaRamp` left it (red, green
+/// and blue, 256 entries each), or `None` while it is the identity.
+pub fn display_gamma_ramp() -> Option<Vec<u16>> {
+    let r = host::surface::gamma_ramp();
+    if r.is_identity() {
+        return None;
+    }
+    Some(r.red.iter().chain(&r.green).chain(&r.blue).copied().collect())
+}
+
 fn get_device_gamma_ramp(ctx: &mut Ctx, _hdc: u32, ramp: u32) -> Result<bool, Fault> {
     let r = host::surface::gamma_ramp();
     let bytes: Vec<u8> = r.red.iter().chain(&r.green).chain(&r.blue).flat_map(|v| v.to_le_bytes()).collect();

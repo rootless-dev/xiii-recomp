@@ -60,7 +60,16 @@ impl Process {
 
 /// Calls the function at guest address `addr` with 32-bit `args` and
 /// returns `EAX`. `ESP` is the same afterwards whatever the callee popped.
+/// When the callee leaves through a non-local transfer, returns 0 with the
+/// CPU untouched; the calling import must then return without further
+/// guest calls (later calls are skipped).
 pub fn call(process: &Process, cpu: &mut Cpu, addr: u32, args: &[u32], conv: CallConv) -> u32 {
+    // An earlier guest call of the same import left through a non-local
+    // transfer (a C++ exception thrown out of a window procedure, say): the
+    // CPU belongs to the transfer until the import has returned.
+    if crate::runtime::is_unwinding(cpu) {
+        return 0;
+    }
     let esp0 = cpu.regs[ESP];
     let esp = esp0.wrapping_sub(4 * (args.len() as u32 + 1));
     let mut frame = Vec::with_capacity(4 * (args.len() + 1));
@@ -78,6 +87,9 @@ pub fn call(process: &Process, cpu: &mut Cpu, addr: u32, args: &[u32], conv: Cal
         invoker.invoke(cpu, addr);
     } else {
         fatal(format_args!("guest function {addr:#010x} called from the host, but no guest invoker is installed"));
+    }
+    if crate::runtime::is_unwinding(cpu) {
+        return 0;
     }
     let expected = match conv {
         CallConv::Stdcall => esp0,

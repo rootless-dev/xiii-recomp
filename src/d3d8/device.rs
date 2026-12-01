@@ -26,7 +26,7 @@ use super::resources::{Buffer, BufferKind, Image, ImageKind, SurfaceRef, write_b
 use super::shadergen::{self, FixedVertexKey, FragmentKey, ProgramKey, ShaderBody, StageKey, TexCoordKey, TexKind, VertexProgram, fsu, vsu};
 use super::types::*;
 use super::vs::{self, Declaration, ElementType};
-use super::{log_once, layer_for};
+use super::{log_once, notify_present, present_layer};
 use crate::win32::Process;
 
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -1538,12 +1538,33 @@ impl Device {
         let back = inner.back_buffer.clone();
         self.upload(&mut inner, std::slice::from_ref(&back));
         Self::end_encoder(&mut inner);
-        if let Some(layer) = layer_for(inner.window) {
+        if let Some(layer) = present_layer(inner.window, back.width, back.height) {
             self.present_to_layer(&mut inner, &layer, &back);
         }
         self.commit(&mut inner);
         inner.frames += 1;
+        drop(inner);
+        notify_present(self);
         D3D_OK
+    }
+
+    /// The device ramp followed by the display ramp set through GDI, as
+    /// the hardware would apply both.
+    fn output_ramp(inner: &Inner) -> Vec<[f32; 4]> {
+        let display = crate::win32::gdi32::display_gamma_ramp();
+        (0..256)
+            .map(|i| {
+                let g = |c: usize| {
+                    let v = inner.gamma[c * 256 + i];
+                    let v = match &display {
+                        Some(ramp) => ramp[c * 256 + usize::from(v >> 8)],
+                        None => v,
+                    };
+                    f32::from(v) / 65535.0
+                };
+                [g(0), g(1), g(2), 1.0]
+            })
+            .collect()
     }
 
     fn present_to_layer(&self, inner: &mut Inner, layer: &CAMetalLayer, back: &Arc<Image>) {
@@ -1558,12 +1579,7 @@ impl Device {
         ca.setStoreAction(MTLStoreAction::Store);
         let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&desc) else { return };
         enc.setRenderPipelineState(&self.gpu.present_pipeline(target.pixelFormat()));
-        let ramp: Vec<[f32; 4]> = (0..256)
-            .map(|i| {
-                let g = |c: usize| f32::from(inner.gamma[c * 256 + i]) / 65535.0;
-                [g(0), g(1), g(2), 1.0]
-            })
-            .collect();
+        let ramp = Self::output_ramp(inner);
         let sampler = self.gpu.sampler(&SamplerKey { min: 2, mag: 2, mip: 0, address: [3, 3, 3], ..Default::default() });
         unsafe {
             enc.setFragmentTexture_atIndex(Some(&source), 0);

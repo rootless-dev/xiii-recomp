@@ -77,6 +77,32 @@ pub struct Image {
 }
 
 impl Image {
+    /// An image for code that exists only in memory (code a program
+    /// unpacks or generates at run time): one executable section covering
+    /// `data`, mapped at `base`, entered at RVA `entry`, without imports,
+    /// exports or relocations.
+    pub fn from_memory(name: &str, base: u32, data: Vec<u8>, entry: u32) -> Image {
+        let size = data.len() as u32;
+        Image {
+            name: name.to_string(),
+            base,
+            size_of_image: size,
+            entry,
+            is_dll: false,
+            sections: vec![Section {
+                name: ".text".into(),
+                rva: 0,
+                virtual_size: size,
+                raw_size: size,
+                characteristics: SECTION_CODE | SECTION_EXECUTE | SECTION_WRITE,
+            }],
+            imports: Vec::new(),
+            exports: Vec::new(),
+            relocs: Vec::new(),
+            data,
+        }
+    }
+
     pub fn parse(name: &str, file: &[u8]) -> Result<Self> {
         ensure!(file.get(..2) == Some(b"MZ"), "{name}: not an MZ executable");
         let pe = u32_at(file, 0x3c)? as usize;

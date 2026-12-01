@@ -863,3 +863,97 @@ fn jump_with_moved_return_address_is_a_tail_call() {
     });
     assert_eq!(p.call("caller", &[]), Ok(0x1234 + 3 + 1));
 }
+
+const WNDPROC_IMPORTS: &[(&str, &str)] = &[
+    ("KERNEL32.dll", "RaiseException"),
+    ("KERNEL32.dll", "RtlUnwind"),
+    ("KERNEL32.dll", "ExitThread"),
+    ("USER32.dll", "CallWindowProcA"),
+];
+
+/// `via_import` hands `proc_label` to `CallWindowProcA(proc, 1, 2, 3, 4)`
+/// and marks `MARK` if the import returns.
+fn call_through_import(s: &mut Asm, proc_label: &'static str) -> Result<(), IcedError> {
+    s.here("via_import")?;
+    for arg in [4, 3, 2, 1] {
+        s.a.push(arg)?;
+    }
+    let proc_ = s.addr(proc_label);
+    s.a.push(proc_ as i32)?;
+    s.a.call(dword_ptr(iat_slot(3)))?;
+    s.a.mov(at(MARK), 0xBAD4u32)?;
+    s.a.ret()
+}
+
+/// A window procedure called by a USER32 import runs as lifted code
+/// through the runtime's guest invoker.
+#[test]
+fn window_procedure_called_by_an_import_runs_lifted_code() {
+    let mut p = Program::build(WNDPROC_IMPORTS, &["via_import"], &[], |s| {
+        call_through_import(s, "wndproc")?;
+        s.here("wndproc")?;
+        s.a.mov(eax, dword_ptr(esp + 4))?;
+        s.a.add(eax, dword_ptr(esp + 8))?;
+        s.a.add(eax, dword_ptr(esp + 12))?;
+        s.a.add(eax, dword_ptr(esp + 16))?;
+        s.a.inc(at(SEARCHED))?;
+        s.a.ret_1(16)
+    });
+    assert_eq!(p.call("via_import", &[]), Ok(10));
+    assert_eq!(p.data(SEARCHED), 1);
+    assert_eq!(p.data(MARK), 0xBAD4, "the import returned to its caller");
+}
+
+/// An exception raised in a window procedure and caught outside the
+/// import that called it: the import returns at once and the catch
+/// continuation runs, without the code after the import call.
+#[test]
+fn exception_from_a_window_procedure_leaves_the_calling_import() {
+    let mut p = Program::build(WNDPROC_IMPORTS, &["frame"], &[], |s| {
+        frame_function(s, "frame", "handler", "via_import", "cont", 42, (SAVED_ESP, SAVED_EBP), true)?;
+        catching_handler(s, "handler", "cont", (SAVED_ESP, SAVED_EBP))?;
+        call_through_import(s, "raiser")?;
+        raiser(s)
+    });
+    let head = p.chain_head();
+    assert_eq!(p.call("frame", &[]), Ok(42));
+    assert_eq!(p.data(MARK), 0, "code after the import or the raise ran");
+    assert_eq!(p.data(CODE), 0xE000_1234);
+    assert_eq!(p.chain_head(), head);
+}
+
+/// Code written to memory at run time (as XIII.exe unpacks its disc check)
+/// is analyzed and lifted when first called, together with the functions
+/// it reaches.
+#[test]
+fn code_written_at_run_time_is_lifted_on_first_call() {
+    const BLOB: u32 = DATA + 0x1000;
+    let mut p = Program::build(KERNEL32_IMPORTS, &["call_blob"], &[], |s| {
+        s.here("call_blob")?;
+        s.a.push(dword_ptr(esp + 4))?;
+        s.a.mov(eax, at(ADDRESS))?;
+        s.a.call(eax)?;
+        s.a.ret()
+    });
+    // blob(x) = helper(x * 3), helper(y) = y + 1, both stdcall.
+    let (code, labels) = assemble(BLOB, |s| {
+        s.here("blob")?;
+        s.a.mov(eax, dword_ptr(esp + 4))?;
+        s.a.imul_3(eax, eax, 3)?;
+        s.a.push(eax)?;
+        let helper = s.label("helper");
+        s.a.call(helper)?;
+        s.a.ret_1(4)?;
+        s.here("helper")?;
+        s.a.mov(eax, dword_ptr(esp + 4))?;
+        s.a.inc(eax)?;
+        s.a.ret_1(4)
+    });
+    let mem = &p.env.process.mem;
+    mem.write_bytes(BLOB, &code).unwrap();
+    mem.write_u32(DATA + ADDRESS, labels["blob"]).unwrap();
+    assert!(p.runtime.code.lookup(labels["blob"]).is_none());
+    assert_eq!(p.call("call_blob", &[5]), Ok(16));
+    assert!(p.runtime.code.lookup(labels["helper"]).is_some(), "callees are lifted with the entry");
+    assert_eq!(p.call("call_blob", &[7]), Ok(22));
+}
