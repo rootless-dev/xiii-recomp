@@ -771,6 +771,70 @@ fn msvcr70_rethrow_from_a_catch_block_reaches_the_outer_frame() {
     assert_eq!(p.chain_head(), head);
 }
 
+/// Guest threads run on host threads of their own; a thread's exit code
+/// comes from its entry's return value or from `ExitThread` deep inside it,
+/// and waiting on its handle joins it.
+#[test]
+fn guest_threads_run_and_report_their_exit_codes() {
+    const THREAD_IMPORTS: &[(&str, &str)] = &[
+        ("KERNEL32.dll", "CreateThread"),
+        ("KERNEL32.dll", "WaitForSingleObject"),
+        ("KERNEL32.dll", "GetExitCodeThread"),
+        ("KERNEL32.dll", "ExitThread"),
+        ("KERNEL32.dll", "CloseHandle"),
+    ];
+    let mut p = Program::build(THREAD_IMPORTS, &["run", "returns", "exits"], &[], |s| {
+        // run(entry, parameter): start a thread, wait for it, return its code.
+        s.here("run")?;
+        s.a.push(ebx)?;
+        s.a.push(0)?;
+        s.a.mov(eax, esp)?;
+        s.a.push(eax)?;
+        s.a.push(0)?;
+        // Stack: flags, &code, code, ebx, return address, entry, parameter.
+        s.a.push(dword_ptr(esp + 24))?;
+        s.a.push(dword_ptr(esp + 24))?;
+        s.a.push(0)?;
+        s.a.push(0)?;
+        s.a.call(dword_ptr(iat_slot(0)))?;
+        s.a.mov(ebx, eax)?;
+        s.a.push(-1)?;
+        s.a.push(ebx)?;
+        s.a.call(dword_ptr(iat_slot(1)))?;
+        s.a.mov(eax, esp)?;
+        s.a.push(eax)?;
+        s.a.push(ebx)?;
+        s.a.call(dword_ptr(iat_slot(2)))?;
+        s.a.push(ebx)?;
+        s.a.call(dword_ptr(iat_slot(4)))?;
+        s.a.pop(eax)?;
+        s.a.pop(ebx)?;
+        s.a.ret()?;
+        // returns(parameter) = parameter * 2
+        s.here("returns")?;
+        s.a.mov(eax, dword_ptr(esp + 4))?;
+        s.a.add(eax, eax)?;
+        s.a.ret_1(4)?;
+        // exits(parameter): ExitThread(parameter + 1) from a nested call.
+        s.here("exits")?;
+        let deeper = s.label("deeper");
+        s.a.push(dword_ptr(esp + 4))?;
+        s.a.call(deeper)?;
+        s.a.mov(dword_ptr(DATA + MARK), 0xBAD9u32)?;
+        s.a.ret_1(4)?;
+        s.here("deeper")?;
+        s.a.mov(eax, dword_ptr(esp + 4))?;
+        s.a.inc(eax)?;
+        s.a.push(eax)?;
+        s.a.call(dword_ptr(iat_slot(3)))?;
+        s.a.int3()
+    });
+    let (returns, exits) = (p.labels["returns"], p.labels["exits"]);
+    assert_eq!(p.call("run", &[returns, 21]), Ok(42));
+    assert_eq!(p.call("run", &[exits, 76]), Ok(77));
+    assert_eq!(p.data(MARK), 0);
+}
+
 /// `pop eax; pop ecx; xchg [esp], eax; jmp eax`: a jump to a function with
 /// the return address moved up the stack is a tail call, not a non-local
 /// transfer (msvcr70 has such a thunk).

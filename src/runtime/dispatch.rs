@@ -81,9 +81,7 @@ fn fake_import(cpu: &mut Cpu, rt: &Runtime, fake: &super::FakeImport) {
         );
     }
     cpu.regs[crate::cpu::EAX] = fake.value;
-    cpu.ret_addr = ret;
-    cpu.ret_slot = esp;
-    cpu.regs[ESP] = esp + 4 + fake.arg_bytes;
+    crate::win32::abi::return_to_guest(cpu, &rt.process.mem, fake.arg_bytes);
 }
 
 fn unknown_target(cpu: &Cpu, rt: &Runtime, target: u32) -> ! {

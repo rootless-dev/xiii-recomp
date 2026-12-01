@@ -284,6 +284,17 @@ pub unsafe fn enter<F: Handler<A>, A>(cpu: *mut Cpu, f: F, name: &'static str, s
     ctx.cpu.regs[ESP] = esp.wrapping_add(popped);
 }
 
+/// Returns from a host import written as a raw `GuestFn` (without the
+/// `stdcall!`/`cdecl!` adapters): records the return in `Cpu::ret_addr` and
+/// `Cpu::ret_slot`, as every return to guest code must (the lifted caller
+/// checks them), then pops the return address and `arg_bytes` of arguments.
+pub fn return_to_guest(cpu: &mut Cpu, mem: &GuestMemory, arg_bytes: u32) {
+    let esp = cpu.regs[ESP];
+    cpu.ret_addr = mem.read_u32(esp).unwrap_or(0);
+    cpu.ret_slot = esp;
+    cpu.regs[ESP] = esp.wrapping_add(4 + arg_bytes);
+}
+
 /// Number of stack bytes a stdcall implementation pops besides the return
 /// address.
 pub fn stack_bytes<F: Handler<A>, A>(_: F) -> u32 {
