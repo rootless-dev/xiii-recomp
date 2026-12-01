@@ -162,17 +162,24 @@ impl Loader {
     /// Loads the given modules from `system_dir` (names matched without
     /// regard to case), maps them and binds every import.
     /// `guest_system_dir` is the Windows directory reported for them.
+    /// A module whose normalized name is a key in `overrides` is loaded
+    /// from the mapped host path instead of the system directory, keeping
+    /// its name and guest path.
     pub fn load_game(
         &mut self,
         mem: &GuestMemory,
         system_dir: &Path,
         guest_system_dir: &str,
         names: &[&str],
+        overrides: &HashMap<String, PathBuf>,
     ) -> Result<()> {
         let mut images = Vec::with_capacity(names.len());
         for name in names {
-            let path = find_file_nocase(system_dir, name)
-                .with_context(|| format!("{name} not found in {}", system_dir.display()))?;
+            let path = match overrides.get(&normalize_dll(name)) {
+                Some(path) => path.clone(),
+                None => find_file_nocase(system_dir, name)
+                    .with_context(|| format!("{name} not found in {}", system_dir.display()))?,
+            };
             let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             let image = Image::parse(name, &bytes)?;
             let guest_path = format!("{}\\{}", guest_system_dir.trim_end_matches('\\'), name);
@@ -737,7 +744,7 @@ mod tests {
         let mem = GuestMemory::new().unwrap();
         let mut loader = Loader::new(&mem, table()).unwrap();
         // `load_game` fails on any unresolved guest-to-guest import.
-        loader.load_game(&mem, &system, "C:\\XIII\\System", GAME_MODULES).unwrap();
+        loader.load_game(&mem, &system, "C:\\XIII\\System", GAME_MODULES, &HashMap::new()).unwrap();
 
         let game: Vec<&Module> = loader.modules().iter().filter(|m| !m.host).collect();
         assert_eq!(game.len(), GAME_MODULES.len());
@@ -793,5 +800,27 @@ mod tests {
         assert!(pos("msvcr70") < pos("Core"));
         assert!(pos("Core") < pos("Engine"));
         assert!(pos("Engine") < pos("WinDrv"));
+    }
+
+    /// An override maps a module name to a host path outside the system
+    /// directory; the module still loads and keeps its name and base.
+    #[test]
+    fn override_loads_executable_from_a_given_path() {
+        let Some(dir) = game_dir() else {
+            eprintln!("XIII_GAME_DIR not set, skipping");
+            return;
+        };
+        let system = find_file_nocase(&dir, "system").expect("system dir");
+        let exe_path = find_file_nocase(&system, "XIII.exe").expect("XIII.exe");
+        // Resolve the executable through the override (its absolute path),
+        // not by scanning the system directory for its name.
+        let mut overrides = HashMap::new();
+        overrides.insert(normalize_dll("XIII.exe"), exe_path);
+        let mem = GuestMemory::new().unwrap();
+        let mut loader = Loader::new(&mem, table()).unwrap();
+        loader.load_game(&mem, &system, "C:\\XIII\\System", GAME_MODULES, &overrides).unwrap();
+        let exe = loader.exe().unwrap();
+        assert_eq!((exe.name.as_str(), exe.base), ("XIII.exe", 0x1090_0000));
+        assert_eq!(exe.guest_path, "C:\\XIII\\System\\XIII.exe");
     }
 }

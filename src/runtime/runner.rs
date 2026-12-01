@@ -44,6 +44,9 @@ pub struct RunOptions {
     /// A disc image, or a directory holding the game's disc images, for the
     /// virtual CD-ROM drive.
     pub cd: Option<std::path::PathBuf>,
+    /// Host path to load `XIII.exe` from, in place of the copy in the
+    /// game's system directory; everything else still comes from there.
+    pub exe: Option<std::path::PathBuf>,
 }
 
 /// Volume labels of the discs the game accepts in the drive (Window.dll's
@@ -119,6 +122,10 @@ unsafe extern "C" fn exit_thread(cpu: *mut Cpu) {
 pub fn prepare(game_dir: &Path, options: &RunOptions) -> Result<Arc<Runtime>> {
     let mut config = ProcessConfig::new(game_dir);
     config.args = options.args.clone();
+    if let Some(exe) = &options.exe {
+        anyhow::ensure!(exe.is_file(), "executable {} is not a file", exe.display());
+        config.exe_override = Some(exe.clone());
+    }
     if let Some(dir) = &options.data_dir {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         config.data_dir = Some(dir.clone());

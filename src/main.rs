@@ -52,6 +52,9 @@ const USAGE: &str = "usage:
       --in-place       write into the game directory instead
       --cd <image|dir> disc image for the CD-ROM drive D:, or a directory
                        with the disc images (the play disc XIII_CD2 is used)
+      --exe <path>     load XIII.exe from this path instead of the copy in
+                       the game's system directory (everything else still
+                       comes from the game directory)
       --threads <n>    lifting threads (default: all cores)
       --fake-import DLL!Symbol=value[:argbytes]
                        debugging aid: make an unimplemented import return
@@ -152,6 +155,7 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--data" => data = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
             "--in-place" => data = None,
             "--cd" => options.cd = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--exe" => options.exe = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
             "--fake-import" => {
                 options.fakes.push(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.to_string());
             }

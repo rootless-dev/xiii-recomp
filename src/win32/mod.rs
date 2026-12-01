@@ -101,6 +101,10 @@ pub struct ProcessConfig {
     /// Directory of the executable, relative to the game directory.
     pub system_dir: String,
     pub exe_name: String,
+    /// Host path to load the executable from, in place of the file named
+    /// `exe_name` in the system directory. The module keeps `exe_name` as
+    /// its name and guest path, so only the file bytes differ.
+    pub exe_override: Option<PathBuf>,
     /// Arguments after the executable path on the command line.
     pub args: Vec<String>,
     /// File the registry is loaded from and saved to.
@@ -140,6 +144,7 @@ impl ProcessConfig {
             guest_root,
             system_dir: "System".into(),
             exe_name: "XIII.exe".into(),
+            exe_override: None,
             args: Vec::new(),
             registry_file: None,
             data_dir: None,
@@ -322,8 +327,12 @@ impl Process {
             .unwrap()
             .resolve_in_game(&guest_dir)
             .map_err(|_| anyhow!("{} not found under {}", self.config.system_dir, self.config.game_dir.display()))?;
+        let mut overrides = std::collections::HashMap::new();
+        if let Some(path) = &self.config.exe_override {
+            overrides.insert(crate::import_names::normalize_dll(&self.config.exe_name), path.clone());
+        }
         let mut loader = self.loader.write().unwrap();
-        loader.load_game(&self.mem, &host_dir, &guest_dir, names)?;
+        loader.load_game(&self.mem, &host_dir, &guest_dir, names, &overrides)?;
         if let Some(exe) = loader.exe() {
             self.mem.write_u32(self.peb + thread::PEB_IMAGE_BASE, exe.base)?;
         }
