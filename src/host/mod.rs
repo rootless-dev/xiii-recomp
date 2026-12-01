@@ -211,6 +211,11 @@ pub fn window_number(hwnd: u32) -> Option<i64> {
     if is_active() { appkit::window_number(hwnd) } else { None }
 }
 
+/// How many GDI frames the host has shown in a window.
+pub fn presented_frames(hwnd: u32) -> u32 {
+    if is_active() { appkit::presented_frames(hwnd) } else { 0 }
+}
+
 /// Releases the cursor and closes every window; called before exiting.
 pub fn shutdown() {
     if is_active() {

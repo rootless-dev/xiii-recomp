@@ -11,6 +11,7 @@ mod loader;
 mod mem;
 mod pe;
 mod win32;
+mod window_test;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -26,7 +27,8 @@ const USAGE: &str = "usage:
                                              find functions and blocks, report coverage
   xiii-recomp imports <game-dir>             list the system imports the game needs
   xiii-recomp load <game-dir>                map the game modules and show the load map
-  xiii-recomp lift <file>                    lift every function of a DLL and report coverage";
+  xiii-recomp lift <file>                    lift every function of a DLL and report coverage
+  xiii-recomp window-test [seconds]          open a test window and print the input it receives";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +60,8 @@ fn run(args: &[String]) -> Result<()> {
         }
         ["load", game] => load_map(Path::new(game)),
         ["lift", file] => lift_survey(Path::new(file)),
+        ["window-test"] => window_test::run(5),
+        ["window-test", seconds] => window_test::run(seconds.parse()?),
         _ => bail!("{USAGE}"),
     }
 }

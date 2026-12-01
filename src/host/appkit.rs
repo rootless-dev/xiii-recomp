@@ -122,6 +122,8 @@ thread_local! {
     static CAPTURED: Cell<bool> = const { Cell::new(false) };
     /// Device-dependent modifier bits of the last `flagsChanged` event.
     static MODIFIERS: Cell<usize> = const { Cell::new(0) };
+    /// GDI frames shown per window.
+    static PRESENTED: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
 }
 
 fn mtm() -> MainThreadMarker {
@@ -599,6 +601,7 @@ pub fn present(hwnd: u32, width: u32, height: u32, pixels: Vec<u32>) {
                 let object: &AnyObject = unsafe { &*(&*image as *const CGImage).cast::<AnyObject>() };
                 unsafe { w.gdi.setContents(Some(object)) };
                 w.gdi.setHidden(false);
+                PRESENTED.with(|p| *p.borrow_mut().entry(hwnd).or_insert(0) += 1);
                 CATransaction::commit();
             }
         });
@@ -691,6 +694,10 @@ pub fn set_clipboard_text(text: String) {
     });
 }
 
+pub fn presented_frames(hwnd: u32) -> u32 {
+    on_main_sync(move |_| PRESENTED.with(|p| p.borrow().get(&hwnd).copied().unwrap_or(0)))
+}
+
 pub fn window_number(hwnd: u32) -> Option<i64> {
     on_main_sync(move |_| WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| w.window.windowNumber() as i64)))
 }
@@ -712,4 +719,41 @@ pub fn shutdown() {
         }
         NSApplication::sharedApplication(mtm).setPresentationOptions(NSApplicationPresentationOptions::Default);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_graphics::CGContext;
+
+    use super::*;
+
+    unsafe extern "C-unwind" {
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: Option<&CGColorSpace>,
+            info: u32,
+        ) -> Option<NonNull<CGContext>>;
+    }
+
+    /// GDI frames (`0x00RRGGBB` words) become images with the right
+    /// channel order: drawn into an RGBA context, red stays red.
+    #[test]
+    fn frames_keep_their_colours() {
+        let frame = Frame { width: 3, height: 1, pixels: vec![0x00FF_0000, 0x0000_FF00, 0x0000_00FF] };
+        let image = image_from_pixels(frame).unwrap();
+        let mut out = vec![0u8; 3 * 4];
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        // kCGImageAlphaPremultipliedLast with the default (big-endian) order.
+        let context = unsafe { CGBitmapContextCreate(out.as_mut_ptr().cast(), 3, 1, 8, 12, Some(&space), 1) }.unwrap();
+        let context = unsafe { CFRetained::from_raw(context) };
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(3.0, 1.0));
+        CGContext::draw_image(Some(&context), rect, Some(&image));
+        drop(context);
+        assert_eq!(out, vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+    }
 }
