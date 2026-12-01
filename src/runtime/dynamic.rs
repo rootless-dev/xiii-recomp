@@ -203,7 +203,9 @@ fn lift_functions(rt: &Runtime, image: &Image, analysis: &analysis::Analysis, kn
         .map(|(entry, id, size, meta, resume)| FunctionInfo { entry, host: jit.address(id) as usize, size, meta, resume })
         .collect();
     let entries = functions.iter().map(|f| f.entry).collect();
-    rt.code.add_dynamic(functions, jit).map_err(|_| anyhow!("too many blocks of run-time code"))?;
+    if !rt.code.add_dynamic(functions, jit) {
+        bail!("too many blocks of run-time code");
+    }
     Ok(entries)
 }
 

@@ -165,13 +165,14 @@ impl Code {
     }
 
     /// Makes functions lifted at run time callable. `jit` owns their
-    /// finalized machine code. Fails when the batch limit is reached.
-    pub fn add_dynamic(&self, mut functions: Vec<FunctionInfo>, jit: JitLifter) -> Result<(), JitLifter> {
+    /// finalized machine code. False (and nothing added) when the batch
+    /// limit is reached.
+    pub fn add_dynamic(&self, mut functions: Vec<FunctionInfo>, jit: JitLifter) -> bool {
         let d = &self.dynamic;
         let mut entries = d.entries.write().unwrap();
         let batch = d.count.load(Ordering::Acquire);
         if batch >= MAX_BATCHES {
-            return Err(jit);
+            return false;
         }
         functions.sort_by_key(|f| f.host);
         for (index, f) in functions.iter().enumerate() {
@@ -181,7 +182,7 @@ impl Code {
         d.count.store(batch + 1, Ordering::Release);
         d.jits.lock().unwrap().push(jit);
         d.present.store(true, Ordering::Release);
-        Ok(())
+        true
     }
 
     /// Stops dispatching to the run-time functions entered at `entries`
