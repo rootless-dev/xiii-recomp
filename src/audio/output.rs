@@ -113,13 +113,70 @@ fn run_null(mut renderer: Renderer, stop: &AtomicBool) {
     let mut scratch = vec![[0.0f32; 2]; MAX_PIECE];
     let start = Instant::now();
     let mut done = 0u64;
+    let mut level = Level::default();
     while !stop.load(Ordering::Acquire) {
         let due = (start.elapsed().as_secs_f64() * rate) as u64;
         while done < due {
             let n = ((due - done) as usize).min(MAX_PIECE);
             renderer.render_stereo(&mut scratch[..n]);
+            level.add(&scratch[..n]);
             done += n as u64;
+            if level.frames >= LEVEL_PERIOD * u64::from(renderer.rate()) {
+                println!("xiii-recomp: audio (null sink) {:.0} s: {}", done as f64 / rate, level.summary());
+                level = Level::default();
+            }
         }
         std::thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+/// Seconds of audio the null sink sums up per report.
+const LEVEL_PERIOD: u64 = 5;
+
+/// Loudness of the audio the null sink discards, so that a run without a
+/// device still shows whether the game produces sound.
+#[derive(Default)]
+struct Level {
+    frames: u64,
+    audible: u64,
+    peak: f32,
+    squares: f64,
+}
+
+impl Level {
+    /// Samples below this are counted as silence (about -60 dBFS).
+    const SILENCE: f32 = 0.001;
+
+    fn add(&mut self, frames: &[[f32; 2]]) {
+        for frame in frames {
+            let loudest = frame[0].abs().max(frame[1].abs());
+            self.peak = self.peak.max(loudest);
+            self.squares += f64::from(frame[0] * frame[0] + frame[1] * frame[1]) / 2.0;
+            self.audible += u64::from(loudest > Self::SILENCE);
+        }
+        self.frames += frames.len() as u64;
+    }
+
+    fn summary(&self) -> String {
+        let frames = self.frames.max(1) as f64;
+        format!(
+            "peak {:.3}, rms {:.4}, audible {:.0}% of the time",
+            self.peak,
+            (self.squares / frames).sqrt(),
+            100.0 * self.audible as f64 / frames
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Level;
+
+    #[test]
+    fn level_reports_peak_rms_and_audible_share() {
+        let mut level = Level::default();
+        level.add(&[[0.0, 0.0]; 3]);
+        level.add(&[[0.5, -0.5]]);
+        assert_eq!(level.summary(), "peak 0.500, rms 0.2500, audible 25% of the time");
     }
 }
