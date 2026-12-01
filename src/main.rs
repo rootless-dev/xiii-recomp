@@ -58,9 +58,10 @@ const USAGE: &str = "usage:
       --after <s>      when to take the screenshot (default 0)
       --then-exit      exit once the (single) screenshot is saved
       --exit-after <s> end the process after this many seconds
-      --sound          start the game's audio subsystem (sound output is
-                       not implemented yet, so by default the game gets
-                       the engine's -nosound switch)";
+      --no-sound       give the game the engine's -nosound switch: no audio
+                       subsystem, no output device (--sound, the default,
+                       undoes it); XIII_AUDIO=null keeps the audio
+                       subsystem but sends its output nowhere";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -119,7 +120,8 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--screenshot" => screenshot = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
             "--after" => after = seconds(iter.next())?,
             "--then-exit" => screenshot_exit = true,
-            "--sound" => session.sound = true,
+            "--no-sound" => session.no_sound = true,
+            "--sound" => session.no_sound = false,
             "--exit-after" => session.exit_after = Some(seconds(iter.next())?),
             "--trace" => options.trace.imports = true,
             "--trace-calls" => {
