@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+cpal = "0.18.2"
 cranelift-codegen = "0.138.0"
 cranelift-frontend = "0.138.0"
 cranelift-jit = "0.138.0"

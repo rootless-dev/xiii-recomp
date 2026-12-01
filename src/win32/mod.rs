@@ -37,6 +37,10 @@ mod shlwapi;
 mod winmm;
 pub mod winsock;
 
+pub mod dsound;
+pub mod sound;
+mod waveout;
+
 #[cfg(test)]
 pub mod testing;
 
@@ -73,6 +77,8 @@ fn register_all(table: &mut HostTable) {
     crate::runtime::runner::register(table);
     advapi32::register(table);
     winmm::register(table);
+    waveout::register(table);
+    dsound::register(table);
     shlwapi::register(table);
     ole32::register(table);
     com::register(table);

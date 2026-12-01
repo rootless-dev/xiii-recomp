@@ -37,10 +37,9 @@ pub struct Options {
     pub screenshot: Option<Screenshot>,
     /// Ends the process this long after the start of the game.
     pub exit_after: Option<Duration>,
-    /// Let the engine start its audio subsystem. Without it the game gets
-    /// the engine's own `-nosound` switch, since sound output (DirectSound
-    /// and `waveOut`) is not implemented yet.
-    pub sound: bool,
+    /// Give the game the engine's own `-nosound` switch, so that it does
+    /// not start its audio subsystem.
+    pub no_sound: bool,
 }
 
 /// The engine's command-line switch that skips the audio subsystem.
@@ -48,7 +47,7 @@ const NO_SOUND: &str = "-nosound";
 
 /// Recompiles and runs the game; never returns once the game started.
 pub fn run(game: &Path, mut options: Options) -> Result<()> {
-    if !options.sound && !options.run.args.iter().any(|a| a.eq_ignore_ascii_case(NO_SOUND)) {
+    if options.no_sound && !options.run.args.iter().any(|a| a.eq_ignore_ascii_case(NO_SOUND)) {
         options.run.args.push(NO_SOUND.to_string());
     }
     let runtime = runner::prepare(game, &options.run)?;

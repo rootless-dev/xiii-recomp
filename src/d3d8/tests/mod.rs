@@ -193,6 +193,38 @@ fn present_uses_the_window_layer_and_notifies_observers() {
     assert_eq!(dev.present(), D3D_OK);
     assert!(!super::layers().lock().unwrap().contains_key(&WINDOW), "a layer the source no longer reports is detached");
     assert_eq!(seen.lock().unwrap().len(), 2);
+
+    // A layer attached explicitly is not the source's to take away.
+    const ATTACHED: u32 = 0x7f7f_0003;
+    let params = PresentParameters { device_window: ATTACHED, ..params };
+    let other = Device::new(Gpu::shared().expect("Metal device"), env.process.clone(), &params, ATTACHED, 0).expect("device");
+    let own = CAMetalLayer::new();
+    assert!(unsafe { super::attach_layer(ATTACHED, Retained::as_ptr(&own) as *mut std::ffi::c_void) });
+    assert_eq!(other.present(), D3D_OK);
+    let kept = super::layers().lock().unwrap().contains_key(&ATTACHED);
+    super::detach_layer(ATTACHED);
+    assert!(kept, "the source does not detach a layer attached with attach_layer");
+    assert_eq!((own.drawableSize().width, own.drawableSize().height), (32.0, 16.0));
+}
+
+/// A device whose window has no layer presents nowhere: it leaves the
+/// layer of another window alone, even when that is the only layer.
+#[test]
+fn present_without_a_window_layer_does_not_touch_other_layers() {
+    use objc2::rc::Retained;
+    use objc2_core_foundation::CGSize;
+    use objc2_quartz_core::CAMetalLayer;
+
+    const OTHER: u32 = 0x7f7f_0002;
+    let layer = CAMetalLayer::new();
+    layer.setDrawableSize(CGSize { width: 40.0, height: 30.0 });
+    assert!(unsafe { super::attach_layer(OTHER, Retained::as_ptr(&layer) as *mut std::ffi::c_void) });
+    let h = Harness::new(4, 4, false);
+    assert_eq!(h.dev.clear(&[], CLEAR_TARGET, 0xff00_00ff, 1.0, 0), D3D_OK);
+    assert_eq!(h.dev.present(), D3D_OK);
+    let size = layer.drawableSize();
+    super::detach_layer(OTHER);
+    assert_eq!((size.width, size.height), (40.0, 30.0));
 }
 
 /// Asserts two colours match within `tol` per channel.

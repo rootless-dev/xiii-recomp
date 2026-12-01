@@ -17,9 +17,9 @@
 //! A device renders into its own back buffer texture. `Present` draws the
 //! back buffer, through the device and display gamma ramps, into the next
 //! drawable of the `CAMetalLayer` of the device window, sized to the back
-//! buffer (Core Animation scales it to the window). The layer is either
-//! attached with [`attach_layer`] or found through the source installed
-//! with [`set_layer_source`]; without one `Present` only ends the frame.
+//! buffer (Core Animation scales it to the window). The layer is the one
+//! the source installed with [`set_layer_source`] reports for that
+//! window; without one `Present` only ends the frame.
 //! Observers registered with [`on_present`] see every presented frame.
 //!
 //! Display modes come from the Win32 display settings: the adapter lists
@@ -61,7 +61,13 @@ pub fn log_once(what: &str) {
     }
 }
 
-struct Layer(Retained<CAMetalLayer>);
+struct Layer {
+    layer: Retained<CAMetalLayer>,
+    /// Found through the layer source, which then decides when it goes
+    /// away; a layer attached with `attach_layer` stays until
+    /// [`detach_layer`].
+    from_source: bool,
+}
 
 // The layer is only used to obtain drawables, which Core Animation allows
 // from any thread.
@@ -73,19 +79,27 @@ fn layers() -> &'static Mutex<HashMap<u32, Layer>> {
 }
 
 /// Makes `layer` (a `CAMetalLayer *`) the presentation target of the
-/// window `hwnd`. The layer is retained and configured for the Metal
-/// device (BGRA8 drawables); `Present` sizes its drawables to the back
-/// buffer.
+/// window `hwnd` until [`detach_layer`], whatever the layer source
+/// reports: a window without a window system behind it. The layer is
+/// retained and configured for the Metal device (BGRA8 drawables);
+/// `Present` sizes its drawables to the back buffer.
 ///
 /// # Safety
 /// `layer` must point to a live `CAMetalLayer`.
+#[cfg(test)]
 pub unsafe fn attach_layer(hwnd: u32, layer: *mut c_void) -> bool {
+    unsafe { insert_layer(hwnd, layer, false) }
+}
+
+/// # Safety
+/// `layer` must point to a live `CAMetalLayer`.
+unsafe fn insert_layer(hwnd: u32, layer: *mut c_void, from_source: bool) -> bool {
     let Some(layer) = (unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) }) else { return false };
     let Some(gpu) = gpu::Gpu::shared() else { return false };
     layer.setDevice(Some(&gpu.device));
     layer.setPixelFormat(gpu::COLOR_FORMAT);
     layer.setFramebufferOnly(true);
-    layers().lock().unwrap().insert(hwnd, Layer(layer));
+    layers().lock().unwrap().insert(hwnd, Layer { layer, from_source });
     true
 }
 
@@ -104,9 +118,9 @@ fn layer_source() -> &'static Mutex<Option<LayerSource>> {
 }
 
 /// Lets devices find the layer of their window by themselves: at every
-/// `Present` a device whose window has no attached layer asks `source`,
-/// and a layer the source no longer reports (the window was destroyed) is
-/// detached.
+/// `Present` a device whose window has no explicitly attached layer asks
+/// `source`, and a layer the source no longer reports (the window was
+/// destroyed) is detached.
 pub fn set_layer_source(source: LayerSource) {
     *layer_source().lock().unwrap() = Some(source);
 }
@@ -116,7 +130,7 @@ pub fn set_layer_source(source: LayerSource) {
 /// size the drawable back to their back buffer, which Core Animation
 /// scales to the window.
 pub fn window_resized(hwnd: u32) {
-    let layer = layers().lock().unwrap().get(&hwnd).map(|l| l.0.clone());
+    let layer = layers().lock().unwrap().get(&hwnd).map(|l| l.layer.clone());
     let Some(layer) = layer else { return };
     let size = presented_sizes().lock().unwrap().get(&hwnd).copied();
     if let Some((width, height)) = size {
@@ -160,36 +174,25 @@ fn notify_present(device: &device::Device) {
 }
 
 /// The layer `hwnd` presents to, with its drawables sized to the back
-/// buffer: the one attached for `hwnd`, the one the layer source reports,
-/// or else the only attached layer (the game creates its device for the
-/// single game window).
+/// buffer: the one attached for `hwnd`, else the one the layer source
+/// reports for it. A window without a layer of its own presents nowhere;
+/// it never borrows another window's layer.
 fn present_layer(hwnd: u32, width: u32, height: u32) -> Option<Retained<CAMetalLayer>> {
-    let source = layer_source().lock().unwrap().as_ref().map(|source| source(hwnd));
+    let current = layers().lock().unwrap().get(&hwnd).map(|l| (Retained::as_ptr(&l.layer) as *mut c_void, l.from_source));
+    let managed = current.is_none_or(|(_, from_source)| from_source);
+    let source = if managed { layer_source().lock().unwrap().as_ref().map(|source| source(hwnd)) } else { None };
     if let Some(found) = source {
-        let attached = layers().lock().unwrap().get(&hwnd).map(|l| Retained::as_ptr(&l.0) as *mut c_void);
+        let attached = current.map(|(layer, _)| layer);
         match found {
             // SAFETY: the source reports live layers.
-            Some(layer) if attached != Some(layer) => _ = unsafe { attach_layer(hwnd, layer) },
+            Some(layer) if attached != Some(layer) => _ = unsafe { insert_layer(hwnd, layer, true) },
             Some(_) => {}
             None if attached.is_some() => detach_layer(hwnd),
             None => {}
         }
     }
-    let layer = layer_for(hwnd)?;
+    let layer = layers().lock().unwrap().get(&hwnd).map(|l| l.layer.clone())?;
     presented_sizes().lock().unwrap().insert(hwnd, (width, height));
     fit_drawable(&layer, width, height);
     Some(layer)
-}
-
-/// The layer for `hwnd`, or the only attached layer when `hwnd` has none
-/// (the game creates its device for the single game window).
-fn layer_for(hwnd: u32) -> Option<Retained<CAMetalLayer>> {
-    let layers = layers().lock().unwrap();
-    if let Some(l) = layers.get(&hwnd) {
-        return Some(l.0.clone());
-    }
-    if layers.len() == 1 {
-        return layers.values().next().map(|l| l.0.clone());
-    }
-    None
 }

@@ -1,5 +1,7 @@
 mod analysis;
 mod app;
+mod audio;
+mod audio_test;
 mod cpu;
 mod d3d8;
 mod disc;
@@ -39,6 +41,8 @@ const USAGE: &str = "usage:
   xiii-recomp load <game-dir>                map the game modules and show the load map
   xiii-recomp lift <file>                    lift every function of a DLL and report coverage
   xiii-recomp window-test [seconds]          open a test window and print the input it receives
+  xiii-recomp audio-test                     play a short, quiet tone sweep and pan test through
+                                             waveOut and DirectSound (XIII_AUDIO=null: no device)
   xiii-recomp run <game-dir> [options] [-- <game arguments>]
                                              recompile the game and run it
       --trace          log host import calls with arguments and results (stderr)
@@ -60,9 +64,10 @@ const USAGE: &str = "usage:
       --after <s>      when to take the screenshot (default 0)
       --then-exit      exit once the (single) screenshot is saved
       --exit-after <s> end the process after this many seconds
-      --sound          start the game's audio subsystem (sound output is
-                       not implemented yet, so by default the game gets
-                       the engine's -nosound switch)
+      --no-sound       give the game the engine's -nosound switch: no audio
+                       subsystem, no output device (--sound, the default,
+                       undoes it); XIII_AUDIO=null keeps the audio
+                       subsystem but sends its output nowhere
       XIII_RECOMP_DUMP_CODE=<dir> in the environment saves every block of
                        run-time code, as lifted, into <dir>";
 
@@ -109,6 +114,7 @@ fn run(args: &[String]) -> Result<()> {
         ["lift", file] => lift_survey(Path::new(file)),
         ["window-test"] => window_test::run(5),
         ["window-test", seconds] => window_test::run(seconds.parse()?),
+        ["audio-test"] => audio_test::run(),
         ["run", game, rest @ ..] => run_game(Path::new(game), rest),
         _ => bail!("{USAGE}"),
     }
@@ -133,7 +139,8 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--screenshot" => screenshot = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
             "--after" => after = seconds(iter.next())?,
             "--then-exit" => screenshot_exit = true,
-            "--sound" => session.sound = true,
+            "--no-sound" => session.no_sound = true,
+            "--sound" => session.no_sound = false,
             "--exit-after" => session.exit_after = Some(seconds(iter.next())?),
             "--trace" => options.trace.imports = true,
             "--trace-calls" => {

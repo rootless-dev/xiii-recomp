@@ -474,12 +474,14 @@ pub fn sync_window(spec: WindowSpec) {
                 create_window(mtm, &spec, content)
             });
             let resized = w.spec.width != spec.width || w.spec.height != spec.height || created;
+            // AppKit reports the moves and resizes made here (including the
+            // constraint applied when the window is ordered front) through
+            // the delegate, synchronously and while the table is borrowed.
             SUPPRESS.set(true);
             w.window.setStyleMask(style_mask(&spec));
             w.window.setTitle(&NSString::from_str(&spec.title));
             let frame = w.window.frameRectForContentRect(content);
             w.window.setFrame_display(frame, true);
-            SUPPRESS.set(false);
             w.view.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), content.size));
             w.client = client;
             w.scale = map.scale;
@@ -496,6 +498,7 @@ pub fn sync_window(spec: WindowSpec) {
             } else {
                 w.window.orderOut(None);
             }
+            SUPPRESS.set(false);
             created && spec.visible
         });
         if created {
@@ -520,10 +523,10 @@ pub fn destroy_window(hwnd: u32) {
 
 pub fn activate_window(hwnd: u32) {
     on_main(move |mtm| {
-        let shown = WINDOWS.with_borrow(|windows| {
-            windows.get(&hwnd).filter(|w| w.spec.visible).map(|w| w.window.makeKeyAndOrderFront(None)).is_some()
-        });
-        if shown {
+        // Ordered front outside the borrow: the delegate may report a move.
+        let window = WINDOWS.with_borrow(|windows| windows.get(&hwnd).filter(|w| w.spec.visible).map(|w| w.window.clone()));
+        if let Some(window) = window {
+            window.makeKeyAndOrderFront(None);
             bring_forward(mtm);
         }
     });
