@@ -22,9 +22,9 @@ objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 objc2-quartz-core = "0.3"
+png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel", "code_asm"] }
-png = "0.18"

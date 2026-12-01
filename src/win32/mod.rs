@@ -484,11 +484,13 @@ impl Process {
         self.loader.write().unwrap().resolve_import(&self.mem, dll, &symbol)
     }
 
-    /// Persists state and ends the host process (`ExitProcess`).
+    /// Persists state, closes the host windows and ends the host process
+    /// (`ExitProcess`).
     pub fn exit(&self, code: u32) -> ! {
         if let Err(error) = self.registry.lock().unwrap().save() {
             eprintln!("xiii-recomp: saving the registry failed: {error}");
         }
+        crate::host::shutdown();
         std::process::exit(code as i32)
     }
 

@@ -1,4 +1,5 @@
 mod analysis;
+mod app;
 mod cpu;
 mod d3d8;
 mod disc;
@@ -17,6 +18,7 @@ mod window_test;
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 
@@ -44,7 +46,17 @@ const USAGE: &str = "usage:
       --fake-import DLL!Symbol=value[:argbytes]
                        debugging aid: make an unimplemented import return
                        `value` and pop `argbytes` (logged on every use)
-      --verify         run Cranelift's IR verifier on every function";
+      --verify         run Cranelift's IR verifier on every function
+      --screenshot <file.png>
+                       save the back buffer of the first frame presented
+                       after --after seconds; a {n} in the name saves one
+                       every --after seconds (1, 2, 3...)
+      --after <s>      when to take the screenshot (default 0)
+      --then-exit      exit once the (single) screenshot is saved
+      --exit-after <s> end the process after this many seconds
+      --sound          start the game's audio subsystem (sound output is
+                       not implemented yet, so by default the game gets
+                       the engine's -nosound switch)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -83,13 +95,27 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 
+fn seconds(value: Option<&&str>) -> Result<Duration> {
+    let value = value.ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+    Ok(Duration::try_from_secs_f64(value.parse()?)?)
+}
+
 fn run_game(game: &Path, args: &[&str]) -> Result<()> {
-    let mut options = runtime::runner::RunOptions::default();
+    let mut session = app::Options::default();
+    let options = &mut session.run;
     let mut data = std::env::var_os("HOME")
         .map(|home| Path::new(&home).join("Library/Application Support/xiii-recomp"));
+    let mut screenshot = None;
+    let mut after = Duration::ZERO;
+    let mut screenshot_exit = false;
     let mut iter = args.iter();
     while let Some(&arg) = iter.next() {
         match arg {
+            "--screenshot" => screenshot = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--after" => after = seconds(iter.next())?,
+            "--then-exit" => screenshot_exit = true,
+            "--sound" => session.sound = true,
+            "--exit-after" => session.exit_after = Some(seconds(iter.next())?),
             "--trace" => options.trace.imports = true,
             "--trace-calls" => {
                 options.trace.imports = true;
@@ -111,9 +137,8 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
         }
     }
     options.data_dir = data;
-    let code = runtime::runner::run(game, &options)?;
-    println!("xiii-recomp: the game's main thread returned {code:#x}");
-    std::process::exit(code)
+    session.screenshot = screenshot.map(|path| app::Screenshot { path, after, exit: screenshot_exit });
+    app::run(game, session)
 }
 
 fn analyze(args: &[&str]) -> Result<()> {
