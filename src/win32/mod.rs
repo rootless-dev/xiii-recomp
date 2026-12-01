@@ -219,6 +219,11 @@ pub struct Process {
     pub env: Mutex<Vec<(String, String)>>,
     pub tls: Mutex<TlsSlots>,
     pub threads: Mutex<Threads>,
+    /// Running threads with a nonzero suspend count. They stop at their
+    /// next host call (see `stop_if_suspended`).
+    suspend_requests: AtomicU32,
+    /// Paired with `threads`; notified when a suspend count drops to zero.
+    resume_cv: Condvar,
     /// Lock held while inspecting or changing any waitable state and any
     /// critical section; `sync_cv` is notified after every change.
     pub sync: Mutex<SyncNames>,
@@ -296,6 +301,8 @@ impl Process {
             env: Mutex::new(env),
             tls: Mutex::new(TlsSlots::default()),
             threads: Mutex::new(Threads::default()),
+            suspend_requests: AtomicU32::new(0),
+            resume_cv: Condvar::new(),
             sync: Mutex::new(SyncNames::default()),
             sync_cv: Condvar::new(),
             peb,
@@ -462,11 +469,53 @@ impl Process {
             .collect()
     }
 
+    /// `SuspendThread` on a running thread: raises its suspend count. The
+    /// thread stops at its next host call, before running any more guest
+    /// code. Returns the previous count.
+    pub fn suspend_running(&self, record: &mut ThreadRecord) -> u32 {
+        let previous = record.suspend_count;
+        record.suspend_count += 1;
+        if previous == 0 {
+            self.suspend_requests.fetch_add(1, Ordering::AcqRel);
+        }
+        previous
+    }
+
+    /// `ResumeThread` on a running thread with a nonzero suspend count:
+    /// lowers it, and lets the thread go on when it reaches zero. Returns
+    /// the previous count.
+    pub fn resume_running(&self, record: &mut ThreadRecord) -> u32 {
+        let previous = record.suspend_count;
+        record.suspend_count -= 1;
+        if record.suspend_count == 0 {
+            self.suspend_requests.fetch_sub(1, Ordering::AcqRel);
+            self.resume_cv.notify_all();
+        }
+        previous
+    }
+
+    /// Blocks the calling guest thread (whose TEB is `teb`) while its
+    /// suspend count is nonzero. Called on the way into and out of host
+    /// calls, where the thread holds no host lock.
+    pub fn stop_if_suspended(&self, teb: u32) {
+        if self.suspend_requests.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let id = thread::teb_thread_id(&self.mem, teb);
+        let mut threads = self.threads.lock().unwrap();
+        while threads.records.get(&id).is_some_and(|r| r.suspend_count > 0 && r.state == ThreadState::Running) {
+            threads = self.resume_cv.wait(threads).unwrap();
+        }
+    }
+
     /// Records a thread's exit and wakes its waiters.
     pub fn thread_exited(&self, id: u32, code: u32) {
         let _guard = self.sync.lock().unwrap();
         let mut threads = self.threads.lock().unwrap();
         if let Some(record) = threads.records.get_mut(&id) {
+            if record.state == ThreadState::Running && record.suspend_count > 0 {
+                self.suspend_requests.fetch_sub(1, Ordering::AcqRel);
+            }
             record.state = ThreadState::Exited(code);
         }
         if let Some(object) = threads.objects.get(&id) {

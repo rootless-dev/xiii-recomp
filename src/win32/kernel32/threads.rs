@@ -3,10 +3,10 @@
 //! `CreateThread` builds the new thread's stack, TEB and CPU and hands it
 //! to the process thread starter (installed by the code runner). Until a
 //! starter exists, runnable threads stay parked and can be collected with
-//! `Process::take_pending_threads`. Suspending a thread that is already
-//! running needs the runner's cooperation and is refused.
+//! `Process::take_pending_threads`. A running thread that gets suspended
+//! stops at its next host call (`Process::stop_if_suspended`).
 
-use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS, put_u32};
+use super::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_MORE_ITEMS, put_u32};
 use crate::mem::Fault;
 use crate::win32::abi::{Ctx, stdcall};
 use crate::win32::handles::{CURRENT_THREAD, Object, WaitKind};
@@ -139,6 +139,9 @@ fn resume_thread(ctx: &mut Ctx, handle: u32) -> u32 {
     if previous == 0 {
         return 0;
     }
+    if record.state == ThreadState::Running {
+        return ctx.process.resume_running(record);
+    }
     record.suspend_count -= 1;
     if record.suspend_count == 0 && record.state == ThreadState::Suspended {
         record.state = ThreadState::Pending;
@@ -161,9 +164,10 @@ fn suspend_thread(ctx: &mut Ctx, handle: u32) -> u32 {
             record.state = ThreadState::Suspended;
             previous
         }
+        Some(record) if record.state == ThreadState::Running => ctx.process.suspend_running(record),
         Some(_) => {
             drop(threads);
-            ctx.fail(ERROR_NOT_SUPPORTED, u32::MAX)
+            ctx.fail(ERROR_INVALID_HANDLE, u32::MAX)
         }
         None => {
             drop(threads);
@@ -286,10 +290,43 @@ mod tests {
         let h = env.call("kernel32", "CreateThread", &[0, 0x2_0000, 0x0040_2000, 0, 0, tid_out]);
         assert_ne!(h, 0);
         assert_eq!(*started.lock().unwrap(), vec![(env.u32_at(tid_out), 0x0040_2000)]);
-        assert_eq!(env.call("kernel32", "SuspendThread", &[h]), u32::MAX, "running threads cannot be suspended");
         assert_eq!(env.call("kernel32", "SetThreadPriority", &[h, 2]), 1);
         assert_eq!(env.call("kernel32", "GetThreadPriority", &[h]), 2);
         assert_eq!(env.call("kernel32", "GetCurrentThread", &[]), CURRENT_THREAD);
         assert_eq!(env.call("kernel32", "GetThreadPriority", &[CURRENT_THREAD]), 0);
+    }
+
+    /// A loading-screen thread is stopped with `SuspendThread` while it
+    /// runs; it must not run guest code again until resumed.
+    #[test]
+    fn suspended_running_thread_stops_at_its_next_host_call() {
+        let mut env = TestEnv::new();
+        let tebs: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let seen = tebs.clone();
+        env.process.set_thread_starter(Box::new(move |_process, cpu, _entry| seen.lock().unwrap().push(cpu.fs_base)));
+        let h = env.call("kernel32", "CreateThread", &[0, 0, 0x0040_2000, 0, 0, 0]);
+        let teb = tebs.lock().unwrap()[0];
+        assert_eq!(env.call("kernel32", "SuspendThread", &[h]), 0);
+        assert_eq!(env.call("kernel32", "SuspendThread", &[h]), 1);
+
+        let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = {
+            let (process, passed) = (env.process.clone(), passed.clone());
+            std::thread::spawn(move || {
+                process.stop_if_suspended(teb);
+                passed.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!passed.load(std::sync::atomic::Ordering::SeqCst), "suspended thread went on");
+        assert_eq!(env.call("kernel32", "ResumeThread", &[h]), 2);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!passed.load(std::sync::atomic::Ordering::SeqCst), "still suspended once");
+        assert_eq!(env.call("kernel32", "ResumeThread", &[h]), 1);
+        worker.join().unwrap();
+        assert!(passed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(env.call("kernel32", "ResumeThread", &[h]), 0);
+        // Other threads never stop.
+        env.process.stop_if_suspended(env.cpu.fs_base);
     }
 }

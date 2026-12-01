@@ -56,12 +56,16 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         return;
     }
     if let Some(f) = rt.process.host_fn_at(target) {
+        // Host calls are where a suspended thread stops (`SuspendThread`).
+        rt.process.stop_if_suspended(cpu_ref.fs_base);
         if rt.trace.imports {
             rt.trace.host_call(cpu_ref, target, f);
         } else {
             // SAFETY: host imports follow the guest ABI.
             unsafe { f(cpu) };
         }
+        // SAFETY: the host function has returned and no longer uses the CPU.
+        rt.process.stop_if_suspended(unsafe { (*cpu).fs_base });
         return;
     }
     match super::dynamic::lift_at(rt, target) {
