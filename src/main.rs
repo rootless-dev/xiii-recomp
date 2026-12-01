@@ -1,3 +1,4 @@
+mod analysis;
 mod cpu;
 mod disc;
 mod extract;
@@ -13,7 +14,9 @@ const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents
   xiii-recomp extract <discs-dir> <out-dir> [English|French|Spanish]
                                              rebuild the installed game tree
-  xiii-recomp pe <file>                      describe a game executable or DLL";
+  xiii-recomp pe <file>                      describe a game executable or DLL
+  xiii-recomp analyze <file>... [--json <out>] [--unexplained <n>]
+                                             find functions and blocks, report coverage";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,8 +41,41 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         ["pe", file] => pe_info(Path::new(file)),
+        ["analyze", rest @ ..] if !rest.is_empty() => analyze(rest),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn analyze(args: &[&str]) -> Result<()> {
+    let mut files = Vec::new();
+    let mut json = None;
+    let mut limit = 20;
+    let mut iter = args.iter();
+    while let Some(&arg) = iter.next() {
+        match arg {
+            "--json" => json = Some(*iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?),
+            "--unexplained" => limit = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.parse()?,
+            file => files.push(Path::new(file)),
+        }
+    }
+    if files.is_empty() {
+        bail!("{USAGE}");
+    }
+    let mut total = analysis::Features::default();
+    let mut modules = std::collections::BTreeMap::new();
+    for file in files {
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        let image = pe::Image::parse(name, &std::fs::read(file)?)?;
+        let result = analysis::analyze(&image)?;
+        print!("{}", analysis::format_summary(&image, &result, limit));
+        total.add(&result.features);
+        modules.insert(image.name.clone(), result);
+    }
+    print!("{}", analysis::format_features(&total));
+    if let Some(path) = json {
+        std::fs::write(path, serde_json::to_vec(&modules)?)?;
+    }
+    Ok(())
 }
 
 fn pe_info(file: &Path) -> Result<()> {
