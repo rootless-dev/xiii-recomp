@@ -181,6 +181,12 @@ impl Gpu {
         if render_target || depth {
             usage |= MTLTextureUsage::RenderTarget;
         }
+        if render_target {
+            // Render targets are read back by the CPU (the engine locks the
+            // back buffer every frame); a compressed layout makes every
+            // read-back decompress the whole surface.
+            desc.setAllowGPUOptimizedContents(false);
+        }
         desc.setUsage(usage);
         self.device.newTextureWithDescriptor(&desc)
     }

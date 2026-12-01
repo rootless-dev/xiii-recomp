@@ -374,20 +374,39 @@ impl Image {
             return;
         }
         let (w, h) = self.level_size(level);
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
+        let off = self.shadow_offset(face, level) as usize;
+        let pitch = self.pitch(level) as usize;
+        let dst = &mut shadow.bytes_mut()[off..off + pitch * h as usize];
+        // The GPU stores B, G, R, A bytes: the locked layout of A8R8G8B8 and
+        // X8R8G8B8 itself, copied straight into the shadow (the engine reads
+        // the whole back buffer back every frame when ReduceMouseLag is on).
+        if matches!(self.format, fmt::A8R8G8B8 | fmt::X8R8G8B8) && pitch == w as usize * 4 {
+            // SAFETY: `dst` holds `pitch * h` bytes.
+            unsafe {
+                texture.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                    std::ptr::NonNull::new(dst.as_mut_ptr().cast()).unwrap(),
+                    pitch,
+                    pitch * h as usize,
+                    region,
+                    level as usize,
+                    face as usize,
+                );
+            }
+            return;
+        }
         let mut rows = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: `rows` holds `w * h` 4-byte texels.
         unsafe {
             texture.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
                 std::ptr::NonNull::new(rows.as_mut_ptr().cast()).unwrap(),
                 (w * 4) as usize,
                 (w * h * 4) as usize,
-                MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } },
+                region,
                 level as usize,
                 face as usize,
             );
         }
-        let off = self.shadow_offset(face, level) as usize;
-        let pitch = self.pitch(level) as usize;
-        let dst = &mut shadow.bytes_mut()[off..off + pitch * h as usize];
         format::from_gpu_rows(&self.info, &rows, w as usize, h as usize, dst, pitch);
     }
 
