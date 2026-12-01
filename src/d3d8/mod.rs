@@ -15,9 +15,16 @@
 //! # Presentation
 //!
 //! A device renders into its own back buffer texture. `Present` draws the
-//! back buffer, scaled and through the gamma ramp, into the next drawable
-//! of the `CAMetalLayer` attached to the device window with
-//! [`attach_layer`]; without an attached layer it only ends the frame.
+//! back buffer, through the device and display gamma ramps, into the next
+//! drawable of the `CAMetalLayer` of the device window, sized to the back
+//! buffer (Core Animation scales it to the window). The layer is either
+//! attached with [`attach_layer`] or found through the source installed
+//! with [`set_layer_source`]; without one `Present` only ends the frame.
+//! Observers registered with [`on_present`] see every presented frame.
+//!
+//! Display modes come from the Win32 display settings: the adapter lists
+//! the modes `EnumDisplaySettings` lists, and a full-screen device switches
+//! the display mode as Windows does.
 
 pub mod caps;
 pub mod com_api;
@@ -34,7 +41,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -67,12 +74,11 @@ fn layers() -> &'static Mutex<HashMap<u32, Layer>> {
 
 /// Makes `layer` (a `CAMetalLayer *`) the presentation target of the
 /// window `hwnd`. The layer is retained and configured for the Metal
-/// device (BGRA8 drawables); its drawable size stays under the caller's
-/// control.
+/// device (BGRA8 drawables); `Present` sizes its drawables to the back
+/// buffer.
 ///
 /// # Safety
 /// `layer` must point to a live `CAMetalLayer`.
-#[allow(dead_code)]
 pub unsafe fn attach_layer(hwnd: u32, layer: *mut c_void) -> bool {
     let Some(layer) = (unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) }) else { return false };
     let Some(gpu) = gpu::Gpu::shared() else { return false };
@@ -84,9 +90,95 @@ pub unsafe fn attach_layer(hwnd: u32, layer: *mut c_void) -> bool {
 }
 
 /// Stops presenting to the layer of `hwnd`.
-#[allow(dead_code)]
 pub fn detach_layer(hwnd: u32) {
     layers().lock().unwrap().remove(&hwnd);
+    presented_sizes().lock().unwrap().remove(&hwnd);
+}
+
+/// Finds the `CAMetalLayer *` showing a window, once the window has one.
+pub type LayerSource = Box<dyn Fn(u32) -> Option<*mut c_void> + Send + Sync>;
+
+fn layer_source() -> &'static Mutex<Option<LayerSource>> {
+    static SOURCE: OnceLock<Mutex<Option<LayerSource>>> = OnceLock::new();
+    SOURCE.get_or_init(Default::default)
+}
+
+/// Lets devices find the layer of their window by themselves: at every
+/// `Present` a device whose window has no attached layer asks `source`,
+/// and a layer the source no longer reports (the window was destroyed) is
+/// detached.
+pub fn set_layer_source(source: LayerSource) {
+    *layer_source().lock().unwrap() = Some(source);
+}
+
+/// Called when the window system resized the layer of `hwnd` (it resets
+/// the drawable size to the new client area): devices presenting there
+/// size the drawable back to their back buffer, which Core Animation
+/// scales to the window.
+pub fn window_resized(hwnd: u32) {
+    let layer = layers().lock().unwrap().get(&hwnd).map(|l| l.0.clone());
+    let Some(layer) = layer else { return };
+    let size = presented_sizes().lock().unwrap().get(&hwnd).copied();
+    if let Some((width, height)) = size {
+        fit_drawable(&layer, width, height);
+    }
+}
+
+/// Back buffer size last presented to each window.
+fn presented_sizes() -> &'static Mutex<HashMap<u32, (u32, u32)>> {
+    static SIZES: OnceLock<Mutex<HashMap<u32, (u32, u32)>>> = OnceLock::new();
+    SIZES.get_or_init(Default::default)
+}
+
+/// Makes the layer's drawables `width`×`height` pixels.
+fn fit_drawable(layer: &CAMetalLayer, width: u32, height: u32) {
+    let size = layer.drawableSize();
+    if size.width as u32 != width || size.height as u32 != height {
+        layer.setDrawableSize(objc2_core_foundation::CGSize::new(f64::from(width), f64::from(height)));
+    }
+}
+
+/// Runs after every `Present`, with the device that presented.
+pub type PresentObserver = Box<dyn Fn(&device::Device) + Send + Sync>;
+
+fn observers() -> &'static Mutex<Vec<Arc<PresentObserver>>> {
+    static OBSERVERS: OnceLock<Mutex<Vec<Arc<PresentObserver>>>> = OnceLock::new();
+    OBSERVERS.get_or_init(Default::default)
+}
+
+/// Registers `observer`, called on the presenting thread after each frame
+/// was handed to the GPU (it may read the back buffer back).
+pub fn on_present(observer: PresentObserver) {
+    observers().lock().unwrap().push(Arc::new(observer));
+}
+
+fn notify_present(device: &device::Device) {
+    let list: Vec<Arc<PresentObserver>> = observers().lock().unwrap().clone();
+    for observer in list {
+        observer(device);
+    }
+}
+
+/// The layer `hwnd` presents to, with its drawables sized to the back
+/// buffer: the one attached for `hwnd`, the one the layer source reports,
+/// or else the only attached layer (the game creates its device for the
+/// single game window).
+fn present_layer(hwnd: u32, width: u32, height: u32) -> Option<Retained<CAMetalLayer>> {
+    let source = layer_source().lock().unwrap().as_ref().map(|source| source(hwnd));
+    if let Some(found) = source {
+        let attached = layers().lock().unwrap().get(&hwnd).map(|l| Retained::as_ptr(&l.0) as *mut c_void);
+        match found {
+            // SAFETY: the source reports live layers.
+            Some(layer) if attached != Some(layer) => _ = unsafe { attach_layer(hwnd, layer) },
+            Some(_) => {}
+            None if attached.is_some() => detach_layer(hwnd),
+            None => {}
+        }
+    }
+    let layer = layer_for(hwnd)?;
+    presented_sizes().lock().unwrap().insert(hwnd, (width, height));
+    fit_drawable(&layer, width, height);
+    Some(layer)
 }
 
 /// The layer for `hwnd`, or the only attached layer when `hwnd` has none

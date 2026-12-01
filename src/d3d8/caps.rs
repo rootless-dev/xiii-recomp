@@ -17,34 +17,30 @@ pub const CAPS_SIZE: usize = 212;
 pub const VENDOR_ID: u32 = 0x10de;
 pub const DEVICE_ID: u32 = 0x0250;
 
-/// Display modes offered for every adapter format.
-pub const MODES: &[(u32, u32)] = &[
-    (640, 480),
-    (800, 600),
-    (1024, 768),
-    (1152, 864),
-    (1280, 720),
-    (1280, 960),
-    (1280, 1024),
-    (1600, 1200),
-    (1920, 1080),
-];
-
 pub const ADAPTER_FORMATS: &[u32] = &[fmt::X8R8G8B8, fmt::R5G6B5];
 
-/// The display mode of the desktop (`GetAdapterDisplayMode`).
-pub const DESKTOP_MODE: (u32, u32, u32, u32) = (1920, 1080, 60, fmt::X8R8G8B8);
+/// A display mode as `D3DDISPLAYMODE` holds it: width, height, refresh
+/// rate and format. The adapter's modes are the display modes Windows
+/// lists (`EnumDisplaySettings`), 16-bit ones as R5G6B5 and 32-bit ones
+/// as X8R8G8B8.
+pub fn display_mode(width: u32, height: u32, refresh: u32, bits: u32) -> (u32, u32, u32, u32) {
+    let format = if bits == 16 { fmt::R5G6B5 } else { fmt::X8R8G8B8 };
+    (width, height, refresh, format)
+}
 
-/// `D3DDISPLAYMODE` entries for `format` (all modes when `format` is
-/// `UNKNOWN`, as `EnumAdapterModes` in D3D8 lists every format).
+/// Every adapter mode (`EnumAdapterModes` in D3D8 lists all formats).
 pub fn modes() -> Vec<(u32, u32, u32, u32)> {
-    let mut out = Vec::new();
-    for &format in ADAPTER_FORMATS {
-        for &(w, h) in MODES {
-            out.push((w, h, 60, format));
-        }
-    }
-    out
+    crate::win32::user32::misc::display_modes()
+        .into_iter()
+        .filter(|m| m.bits == 16 || m.bits == 32)
+        .map(|m| display_mode(m.width, m.height, m.refresh, m.bits))
+        .collect()
+}
+
+/// The current display mode (`GetAdapterDisplayMode`).
+pub fn desktop_mode(ctx: &crate::win32::abi::Ctx) -> (u32, u32, u32, u32) {
+    let m = crate::win32::user32::misc::current_display_mode(ctx);
+    display_mode(m.width, m.height, m.refresh, m.bits)
 }
 
 /// `D3DADAPTER_IDENTIFIER8`.

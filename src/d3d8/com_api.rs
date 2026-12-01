@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use super::caps;
 use super::device::Device;
+use super::format::FormatInfo;
 use super::gpu::Gpu;
 use super::resources::{Buffer, BufferKind, Image, ImageKind, SurfaceRef};
 use super::types::*;
@@ -381,9 +382,28 @@ fn d3d_get_adapter_display_mode(ctx: &mut Ctx, _this: u32, adapter: u32, out: u3
     if adapter != 0 {
         return Ok(D3DERR_INVALIDCALL);
     }
-    let (w, h, r, f) = caps::DESKTOP_MODE;
+    let (w, h, r, f) = caps::desktop_mode(ctx);
     write_words(ctx, out, &[w, h, r, f])?;
     Ok(D3D_OK)
+}
+
+/// A full-screen device switches the display to its back buffer's mode,
+/// a windowed one runs in the desktop's mode, as in Windows.
+fn apply_display_mode(ctx: &mut Ctx, params: &PresentParameters) {
+    use crate::win32::user32::misc;
+    let current = misc::current_display_mode(ctx);
+    let wanted = if params.windowed != 0 {
+        crate::win32::user32::user(ctx).native_mode
+    } else {
+        let mut mode = current;
+        mode.width = params.back_buffer_width;
+        mode.height = params.back_buffer_height;
+        mode.bits = if FormatInfo::of(params.back_buffer_format).is_some_and(|f| f.bits == 16) { 16 } else { 32 };
+        mode
+    };
+    if wanted != current {
+        misc::set_display_mode(ctx, wanted);
+    }
 }
 
 fn d3d_check_device_type(_ctx: &mut Ctx, _this: u32, adapter: u32, dev_type: u32, display: u32, back: u32, _windowed: u32) -> u32 {
@@ -437,7 +457,9 @@ fn d3d_create_device(ctx: &mut Ctx, this: u32, adapter: u32, dev_type: u32, focu
         Err(e) => return Ok(e),
     };
     // D3D fills in the defaults it chose.
-    write_words(ctx, params, &device.params().to_words())?;
+    let chosen = device.params();
+    write_words(ctx, params, &chosen.to_words())?;
+    apply_display_mode(ctx, &chosen);
     ctx.process.com.add_ref(this);
     let host = Arc::new(DeviceCom {
         device,
@@ -489,7 +511,7 @@ fn dev_get_display_mode(ctx: &mut Ctx, this: u32, out: u32) -> Result<u32, Fault
     let d = or_invalid!(dev(ctx, this));
     let p = d.device.params();
     if p.windowed != 0 {
-        let (w, h, r, f) = caps::DESKTOP_MODE;
+        let (w, h, r, f) = caps::desktop_mode(ctx);
         write_words(ctx, out, &[w, h, r, f])?;
     } else {
         write_words(ctx, out, &[p.back_buffer_width, p.back_buffer_height, 60, p.back_buffer_format])?;
@@ -527,7 +549,9 @@ fn dev_reset(ctx: &mut Ctx, this: u32, params: u32) -> Result<u32, Fault> {
     }
     let r = d.device.reset(&pp);
     if r == D3D_OK {
-        write_words(ctx, params, &d.device.params().to_words())?;
+        let chosen = d.device.params();
+        write_words(ctx, params, &chosen.to_words())?;
+        apply_display_mode(ctx, &chosen);
     }
     Ok(r)
 }

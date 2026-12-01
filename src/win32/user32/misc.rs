@@ -454,6 +454,16 @@ fn enum_display_settings_w(ctx: &mut Ctx, device: u32, index: u32, out: u32) -> 
     enum_display_settings(ctx, device, index, out, Enc::W)
 }
 
+/// Every display mode `EnumDisplaySettings` lists, smallest first.
+pub fn display_modes() -> Vec<host::display::DisplayMode> {
+    host::display::modes()
+}
+
+/// The current display mode of the guest screen.
+pub fn current_display_mode(ctx: &Ctx) -> host::display::DisplayMode {
+    user(ctx).mode
+}
+
 /// Switches the guest screen to `mode` (the real display is untouched)
 /// and tells the windows.
 pub fn set_display_mode(ctx: &mut Ctx, mode: host::display::DisplayMode) {
