@@ -35,6 +35,9 @@ pub mod runner;
 pub mod seh;
 pub mod trace;
 
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use crate::cpu::{Cpu, EAX, ESP};
@@ -71,7 +74,7 @@ pub struct PendingFault {
 }
 
 /// A non-local transfer in progress.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unwind {
     /// The guest returned to `ra`, popped from `slot`, which is not the
     /// call site whose host frame received the return; `regs` and `eflags`
