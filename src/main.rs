@@ -1,9 +1,12 @@
 mod cpu;
 mod disc;
 mod extract;
+mod inventory;
 mod ishield;
+mod loader;
 mod mem;
 mod pe;
+mod win32;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,7 +17,9 @@ const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents
   xiii-recomp extract <discs-dir> <out-dir> [English|French|Spanish]
                                              rebuild the installed game tree
-  xiii-recomp pe <file>                      describe a game executable or DLL";
+  xiii-recomp pe <file>                      describe a game executable or DLL
+  xiii-recomp imports <game-dir>             list the system imports the game needs
+  xiii-recomp load <game-dir>                map the game modules and show the load map";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,8 +44,35 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         ["pe", file] => pe_info(Path::new(file)),
+        ["imports", game] => {
+            print!("{}", inventory::Inventory::scan(Path::new(game))?.report());
+            Ok(())
+        }
+        ["load", game] => load_map(Path::new(game)),
         _ => bail!("{USAGE}"),
     }
+}
+
+fn load_map(game: &Path) -> Result<()> {
+    let process = win32::Process::new(win32::ProcessConfig::new(game))?;
+    process.load_modules(loader::GAME_MODULES)?;
+    let loader = process.loader.read().unwrap();
+    let mut modules: Vec<&loader::Module> = loader.modules().iter().collect();
+    modules.sort_by_key(|m| m.base);
+    for m in modules {
+        let note = if m.host {
+            "host pseudo-module".to_string()
+        } else if m.relocated() {
+            format!("relocated from {:#010x}", m.preferred_base)
+        } else {
+            "preferred base".to_string()
+        };
+        println!("{:#010x}-{:#010x}  {:<16} {note}", m.base, m.base + m.size, m.name);
+    }
+    let stubs = loader.stubs();
+    let missing = stubs.iter().filter(|s| !s.implemented).count();
+    println!("{} host import stubs bound, {missing} of them traps", stubs.len());
+    Ok(())
 }
 
 fn pe_info(file: &Path) -> Result<()> {
