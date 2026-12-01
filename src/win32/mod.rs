@@ -548,6 +548,12 @@ impl Process {
         if let Err(error) = self.registry.lock().unwrap().save() {
             eprintln!("xiii-recomp: saving the registry failed: {error}");
         }
+        // A fatal engine error ends in the C runtime's abort, many lines
+        // after the engine logged it: repeat it as the last thing printed.
+        if let Some(error) = crate::runtime::backtrace::engine_error(self) {
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            eprintln!("\nxiii-recomp: the game stopped on an engine error (exit code {code}):\n{error}\n");
+        }
         crate::host::shutdown();
         std::process::exit(code as i32)
     }

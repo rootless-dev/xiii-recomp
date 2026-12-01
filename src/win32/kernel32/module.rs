@@ -6,6 +6,9 @@
 //! succeeds only for symbols the host implements, so callers fall back to
 //! their alternatives instead of calling a trap.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
+
 use super::{Enc, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
 use super::{ERROR_RESOURCE_DATA_NOT_FOUND, ERROR_RESOURCE_NAME_NOT_FOUND, ERROR_RESOURCE_TYPE_NOT_FOUND};
 use crate::mem::{Fault, GuestMemory};
@@ -113,9 +116,25 @@ fn load_library(ctx: &mut Ctx, name: u32, enc: Enc) -> Result<u32, Fault> {
             Ok(base)
         }
         None => {
-            eprintln!("xiii-recomp: LoadLibrary({name}) failed: no such game module or system DLL");
+            report_failed_load(ctx, &name);
             Ok(ctx.fail(ERROR_MOD_NOT_FOUND, 0))
         }
+    }
+}
+
+/// Probing for a DLL that is not there is normal (the engine looks for a
+/// native module behind every script package), so only a file that exists
+/// but cannot be loaded, or a missing system DLL named without a path, is
+/// reported, once per name.
+fn report_failed_load(ctx: &Ctx, name: &str) {
+    static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let exists = ctx.process.fs.lock().unwrap().resolve_existing(name).is_ok();
+    if !exists && name.contains(['\\', '/']) {
+        return;
+    }
+    if REPORTED.lock().unwrap().get_or_insert_default().insert(name.to_ascii_lowercase()) {
+        let why = if exists { "not a game module or system DLL that can be loaded" } else { "no such system DLL" };
+        eprintln!("xiii-recomp: LoadLibrary({name}) failed: {why}");
     }
 }
 
@@ -149,8 +168,12 @@ fn get_proc_address(ctx: &mut Ctx, handle: u32, name: u32) -> Result<u32, Fault>
     match found {
         Some(addr) => Ok(addr),
         None => {
+            static REPORTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
             if let Some((module, true)) = module {
-                eprintln!("xiii-recomp: GetProcAddress({module}, {symbol:?}): not implemented, returning NULL");
+                let line = format!("GetProcAddress({module}, {symbol:?})");
+                if REPORTED.lock().unwrap().get_or_insert_default().insert(line.clone()) {
+                    eprintln!("xiii-recomp: {line}: not implemented, returning NULL");
+                }
             }
             Ok(ctx.fail(ERROR_PROC_NOT_FOUND, 0))
         }
