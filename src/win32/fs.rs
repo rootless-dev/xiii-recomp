@@ -197,6 +197,13 @@ impl FileSystem {
         current
     }
 
+    /// The host path of an existing file or directory in the game
+    /// directory itself, ignoring the overlay.
+    pub fn resolve_in_game(&self, path: &str) -> Result<PathBuf, u32> {
+        let full = self.normalize(path)?;
+        self.resolve(&full).into_iter().find(|p| p.starts_with(&self.root)).ok_or(ERROR_PATH_NOT_FOUND)
+    }
+
     /// The host path of an existing file or directory.
     pub fn resolve_existing(&self, path: &str) -> Result<PathBuf, u32> {
         let full = self.normalize(path)?;

@@ -59,6 +59,19 @@ pub struct Runtime {
     pub trace: Trace,
     /// Bases of the DLLs whose entry points ran, in initialization order.
     pub initialized: std::sync::Mutex<Vec<u32>>,
+    /// `--fake-import` overrides, by import stub address.
+    pub fakes: std::collections::HashMap<u32, FakeImport>,
+}
+
+/// A debugging override for an import the runtime does not implement: it
+/// returns a fixed value and pops a fixed number of argument bytes. It is
+/// not an implementation; it lets a run continue past a known gap.
+#[derive(Clone, Debug)]
+pub struct FakeImport {
+    pub name: String,
+    pub value: u32,
+    pub arg_bytes: u32,
+    pub calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// A guest fault caught by the signal handler, waiting to be raised as a

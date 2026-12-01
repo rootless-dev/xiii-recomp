@@ -37,6 +37,66 @@ pub struct RunOptions {
     pub args: Vec<String>,
     /// Directory the game's writes go to, instead of the game directory.
     pub data_dir: Option<std::path::PathBuf>,
+    /// `DLL!Symbol=value[:argument bytes]` overrides for imports the
+    /// runtime does not implement (debugging aid, see `FakeImport`).
+    pub fakes: Vec<String>,
+    /// A disc image, or a directory holding the game's disc images, for the
+    /// virtual CD-ROM drive.
+    pub cd: Option<std::path::PathBuf>,
+}
+
+/// Volume labels of the discs the game accepts in the drive (Window.dll's
+/// `UnWinIsCdAvailable` compares the label with these).
+const PLAY_DISCS: [&str; 3] = ["XIII_CD2", "XIII_CD3", "XIII_CD4"];
+
+/// The disc image to put in the drive: `path` itself, or the first play
+/// disc among the images found below the directory `path`.
+fn play_disc(path: &Path) -> Result<std::path::PathBuf> {
+    if path.is_file() {
+        return Ok(path.to_path_buf());
+    }
+    let mut images = Vec::new();
+    let mut dirs = vec![path.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let p = entry?.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin") || e.eq_ignore_ascii_case("iso")) {
+                images.push(p);
+            }
+        }
+    }
+    images.sort();
+    let mut labelled = Vec::new();
+    for image in images {
+        if let Ok(disc) = crate::disc::Disc::open(&image) {
+            labelled.push((disc.volume.clone(), image));
+        }
+    }
+    for wanted in PLAY_DISCS {
+        if let Some((_, image)) = labelled.iter().find(|(label, _)| label.eq_ignore_ascii_case(wanted)) {
+            return Ok(image.clone());
+        }
+    }
+    let found: Vec<&str> = labelled.iter().map(|(l, _)| l.as_str()).collect();
+    bail!("no play disc ({}) among the images in {} (found {found:?})", PLAY_DISCS.join(", "), path.display())
+}
+
+/// Parses `DLL!Symbol=value[:argument bytes]`.
+fn parse_fake(spec: &str) -> Result<(String, String, u32, u32)> {
+    let bad = || anyhow!("--fake-import {spec}: expected DLL!Symbol=value[:argument bytes]");
+    let (name, rest) = spec.split_once('=').ok_or_else(bad)?;
+    let (dll, symbol) = name.split_once('!').ok_or_else(bad)?;
+    let (value, bytes) = rest.split_once(':').unwrap_or((rest, "0"));
+    let number = |s: &str| -> Result<u32> {
+        let s = s.trim();
+        Ok(match s.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16)?,
+            None => s.parse::<i64>()? as u32,
+        })
+    };
+    Ok((dll.to_string(), symbol.to_string(), number(value)?, number(bytes)?))
 }
 
 pub fn register(t: &mut HostTable) {
@@ -63,6 +123,11 @@ pub fn run(game_dir: &Path, options: &RunOptions) -> Result<i32> {
         config.data_dir = Some(dir.clone());
         config.registry_file = Some(dir.join("registry.json"));
     }
+    if let Some(cd) = &options.cd {
+        let image = play_disc(cd)?;
+        println!("xiii-recomp: drive D: holds {}", image.display());
+        config.cd_image = Some(image);
+    }
     let process = Process::new(config)?;
     process.load_modules(GAME_MODULES)?;
     let (runtime, stats) = build(&process, options)?;
@@ -80,9 +145,30 @@ pub fn run(game_dir: &Path, options: &RunOptions) -> Result<i32> {
 
 /// Lifts the program loaded in `process`.
 pub fn build(process: &Arc<Process>, options: &RunOptions) -> Result<(Runtime, Stats)> {
-    let pipeline_options = pipeline::Options { trace: options.trace, verify: options.verify, threads: options.threads };
+    let mut fakes = std::collections::HashMap::new();
+    for spec in &options.fakes {
+        let (dll, symbol, value, arg_bytes) = parse_fake(spec)?;
+        let stub = process
+            .resolve_import(&dll, &symbol)
+            .filter(|&a| process.loader.read().unwrap().stub_at(a).is_some())
+            .ok_or_else(|| anyhow!("--fake-import {spec}: {dll}!{symbol} is not a system DLL import"))?;
+        let name = format!("{}!{symbol}", dll.to_ascii_uppercase());
+        fakes.insert(stub, super::FakeImport { name, value, arg_bytes, calls: Default::default() });
+    }
+    let pipeline_options = pipeline::Options {
+        trace: options.trace,
+        verify: options.verify,
+        threads: options.threads,
+        dispatched_stubs: fakes.keys().copied().collect(),
+    };
     let (code, stats) = pipeline::build(process, &pipeline_options)?;
-    let runtime = Runtime { process: process.clone(), code, trace: options.trace, initialized: Mutex::new(Vec::new()) };
+    let runtime = Runtime {
+        process: process.clone(),
+        code,
+        trace: options.trace,
+        initialized: Mutex::new(Vec::new()),
+        fakes,
+    };
     Ok((runtime, stats))
 }
 

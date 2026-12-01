@@ -50,6 +50,7 @@ const FILE_TYPE_CHAR: u32 = 2;
 
 const DRIVE_NO_ROOT_DIR: u32 = 1;
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_CDROM: u32 = 5;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
@@ -106,6 +107,8 @@ pub fn register(t: &mut HostTable) {
     t.add(k, "GetLogicalDrives", stdcall!(get_logical_drives));
     t.add(k, "GetDiskFreeSpaceA", stdcall!(get_disk_free_space_a));
     t.add(k, "GetVolumeInformationA", stdcall!(get_volume_information_a));
+    t.add(k, "GetLogicalDriveStringsA", stdcall!(get_logical_drive_strings_a));
+    t.add(k, "QueryDosDeviceA", stdcall!(query_dos_device_a));
     t.add(k, "GetStdHandle", stdcall!(get_std_handle));
     t.add(k, "SetStdHandle", stdcall!(set_std_handle));
     t.add(k, "DuplicateHandle", stdcall!(duplicate_handle));
@@ -840,8 +843,64 @@ fn copy_file_a(ctx: &mut Ctx, src: u32, dst: u32, fail_if_exists: bool) -> Resul
 
 fn drive_type(ctx: &mut Ctx, root: Option<String>) -> u32 {
     let root = root.unwrap_or_else(|| ctx.process.fs.lock().unwrap().cwd().to_string());
+    if ctx.process.cdrom.as_ref().is_some_and(|cd| cd.is_root(&root)) {
+        return DRIVE_CDROM;
+    }
     let drive = root.get(..2).map(str::to_ascii_uppercase);
     if drive.as_deref() == Some("C:") && root.len() <= 3 { DRIVE_FIXED } else { DRIVE_NO_ROOT_DIR }
+}
+
+/// Drive letters that exist: `C:` and the CD-ROM drive.
+fn drive_letters(ctx: &Ctx) -> Vec<char> {
+    let mut letters = vec!['C'];
+    letters.extend(ctx.process.cdrom.as_ref().map(|cd| cd.letter));
+    letters
+}
+
+fn get_logical_drive_strings_a(ctx: &mut Ctx, size: u32, buf: u32) -> Result<u32, Fault> {
+    let mut text: Vec<u8> = Vec::new();
+    for letter in drive_letters(ctx) {
+        text.extend_from_slice(format!("{letter}:\\").as_bytes());
+        text.push(0);
+    }
+    let len = text.len() as u32;
+    if len + 1 > size || buf == 0 {
+        return Ok(len + 1);
+    }
+    text.push(0);
+    ctx.mem().write_bytes(buf, &text)?;
+    Ok(len)
+}
+
+/// `QueryDosDevice` for a drive: the NT device behind it.
+fn query_dos_device_a(ctx: &mut Ctx, name: u32, buf: u32, size: u32) -> Result<u32, Fault> {
+    let name = Enc::A.read_opt(ctx.mem(), name)?;
+    let Some(name) = name else {
+        // Every DOS device name; the drives are the ones programs look for.
+        let mut list: Vec<u8> = Vec::new();
+        for letter in drive_letters(ctx) {
+            list.extend_from_slice(format!("{letter}:").as_bytes());
+            list.push(0);
+        }
+        list.push(0);
+        if list.len() as u32 > size {
+            return Ok(ctx.fail(super::ERROR_INSUFFICIENT_BUFFER, 0));
+        }
+        ctx.mem().write_bytes(buf, &list)?;
+        return Ok(list.len() as u32);
+    };
+    let target = match name.to_ascii_uppercase().as_str() {
+        "C:" => "\\Device\\HarddiskVolume1".to_string(),
+        n if ctx.process.cdrom.as_ref().is_some_and(|cd| cd.is_root(n)) => "\\Device\\CdRom0".to_string(),
+        _ => return Ok(ctx.fail(super::ERROR_FILE_NOT_FOUND, 0)),
+    };
+    let mut bytes = target.into_bytes();
+    bytes.extend_from_slice(&[0, 0]);
+    if bytes.len() as u32 > size {
+        return Ok(ctx.fail(super::ERROR_INSUFFICIENT_BUFFER, 0));
+    }
+    ctx.mem().write_bytes(buf, &bytes)?;
+    Ok(bytes.len() as u32)
 }
 
 fn get_drive_type_a(ctx: &mut Ctx, root: u32) -> Result<u32, Fault> {
@@ -854,8 +913,8 @@ fn get_drive_type_w(ctx: &mut Ctx, root: u32) -> Result<u32, Fault> {
     Ok(drive_type(ctx, root))
 }
 
-fn get_logical_drives(_ctx: &mut Ctx) -> u32 {
-    1 << 2
+fn get_logical_drives(ctx: &mut Ctx) -> u32 {
+    drive_letters(ctx).iter().fold(0, |mask, &l| mask | 1 << (l as u32 - 'A' as u32))
 }
 
 /// Reports 1 GiB free of 2 GiB, small enough for 32-bit arithmetic.
@@ -883,10 +942,18 @@ fn get_volume_information_a(
     fs_name_size: u32,
 ) -> Result<bool, Fault> {
     let root = Enc::A.read_opt(ctx.mem(), root)?;
-    if drive_type(ctx, root) != DRIVE_FIXED {
-        return Ok(ctx.fail(ERROR_PATH_NOT_FOUND, false));
-    }
-    for (buf, size, text) in [(name, name_size, "XIII"), (fs_name, fs_name_size, "NTFS")] {
+    let (label, fs, serial_number, component, fs_flags) = match drive_type(ctx, root) {
+        DRIVE_FIXED => ("XIII".to_string(), "NTFS", 0x1234_ABCD, 255, 0x6),
+        DRIVE_CDROM => {
+            let cd = ctx.process.cdrom.as_ref().expect("CD-ROM drive");
+            // CDFS on a Joliet disc: case-preserving Unicode names on a
+            // read-only volume.
+            (cd.disc.volume.clone(), "CDFS", cd.disc.serial, 110, 0x0008_0006)
+        }
+        _ => return Ok(ctx.fail(ERROR_PATH_NOT_FOUND, false)),
+    };
+    let (serial_out, component_out, flags_out) = (serial, max_component, flags);
+    for (buf, size, text) in [(name, name_size, label.as_str()), (fs_name, fs_name_size, fs)] {
         if buf != 0 {
             if size <= Enc::A.len(text) {
                 return Ok(ctx.fail(super::ERROR_INSUFFICIENT_BUFFER, false));
@@ -894,9 +961,9 @@ fn get_volume_information_a(
             Enc::A.write(ctx.mem(), buf, text)?;
         }
     }
-    put_u32(ctx.mem(), serial, 0x1234_ABCD)?;
-    put_u32(ctx.mem(), max_component, 255)?;
-    put_u32(ctx.mem(), flags, 0x6)?;
+    put_u32(ctx.mem(), serial_out, serial_number)?;
+    put_u32(ctx.mem(), component_out, component)?;
+    put_u32(ctx.mem(), flags_out, fs_flags)?;
     Ok(true)
 }
 
@@ -1264,6 +1331,94 @@ mod tests {
         let label = env.alloc(32);
         assert_eq!(env.call("kernel32", "GetVolumeInformationA", &[root, label, 32, vals, 0, 0, 0, 0]), 1);
         assert_eq!(env.read_cstr(label), "XIII");
+    }
+
+    /// A minimal ISO9660 image (2048-byte sectors) labelled `label` holding
+    /// one file, `README.TXT`.
+    fn iso_image(label: &str) -> Vec<u8> {
+        let mut image = vec![0u8; 20 * 2048];
+        let record = |at: &mut [u8], lba: u32, size: u32, dir: bool, name: &[u8]| {
+            at[0] = (33 + name.len() + (name.len() + 1) % 2) as u8;
+            at[2..6].copy_from_slice(&lba.to_le_bytes());
+            at[10..14].copy_from_slice(&size.to_le_bytes());
+            at[25] = if dir { 2 } else { 0 };
+            at[32] = name.len() as u8;
+            at[33..33 + name.len()].copy_from_slice(name);
+            at[0] as usize
+        };
+        let pvd = &mut image[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[40..72].fill(b' ');
+        pvd[40..40 + label.len()].copy_from_slice(label.as_bytes());
+        record(&mut pvd[156..190], 18, 2048, true, &[0]);
+        let end = &mut image[17 * 2048..18 * 2048];
+        end[0] = 255;
+        end[1..6].copy_from_slice(b"CD001");
+        let dir = &mut image[18 * 2048..19 * 2048];
+        let mut at = record(dir, 18, 2048, true, &[0]);
+        at += record(&mut dir[at..], 18, 2048, true, &[1]);
+        record(&mut dir[at..], 19, 5, false, b"README.TXT;1");
+        image[19 * 2048..19 * 2048 + 5].copy_from_slice(b"hello");
+        image
+    }
+
+    #[test]
+    fn cdrom_drive_reports_the_disc_in_it() {
+        let dir = crate::win32::testing::TempDir::new("cd");
+        let image = dir.path().join("disc.iso");
+        std::fs::write(&image, iso_image("XIII_CD2")).unwrap();
+        let mut env = TestEnv::with_config(|config| config.cd_image = Some(image.clone()));
+        let d = env.cstr("d:\\");
+        assert_eq!(env.call("kernel32", "GetDriveTypeA", &[d]), DRIVE_CDROM);
+        let e = env.cstr("E:\\");
+        assert_eq!(env.call("kernel32", "GetDriveTypeA", &[e]), DRIVE_NO_ROOT_DIR);
+        assert_eq!(env.call("kernel32", "GetLogicalDrives", &[]), 0b1100);
+        let label = env.alloc(32);
+        let fs = env.alloc(16);
+        let vals = env.alloc(12);
+        assert_eq!(env.call("kernel32", "GetVolumeInformationA", &[d, label, 32, vals, vals + 4, vals + 8, fs, 16]), 1);
+        assert_eq!(env.read_cstr(label), "XIII_CD2");
+        assert_eq!(env.read_cstr(fs), "CDFS");
+        assert_eq!(env.u32_at(vals + 8) & 0x8_0000, 0x8_0000, "read-only volume");
+        let strings = env.alloc(16);
+        assert_eq!(env.call("kernel32", "GetLogicalDriveStringsA", &[16, strings]), 8);
+        assert_eq!(env.mem().read_bytes(strings, 9).unwrap(), b"C:\\\0D:\\\0\0");
+        let drive = env.cstr("D:");
+        let device = env.alloc(64);
+        assert!(env.call("kernel32", "QueryDosDeviceA", &[drive, device, 64]) > 0);
+        assert_eq!(env.read_cstr(device), "\\Device\\CdRom0");
+    }
+
+    #[test]
+    fn writes_go_to_the_data_overlay() {
+        let data = crate::win32::testing::TempDir::new("overlay");
+        let overlay = data.path().to_path_buf();
+        let mut env = TestEnv::with_config(|config| config.data_dir = Some(overlay.clone()));
+        std::fs::write(env.dir.path().join("System/Game.ini"), b"[A]\r\n").unwrap();
+        // Appending to a game file copies it into the overlay first.
+        let name = env.cstr("Game.ini");
+        let h = env.call("kernel32", "CreateFileA", &[name, GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0]);
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        env.call("kernel32", "SetFilePointer", &[h, 0, 0, 2]);
+        let text = env.cstr("B=1\r\n");
+        let written = env.alloc(4);
+        assert_eq!(env.call("kernel32", "WriteFile", &[h, text, 5, written, 0]), 1);
+        env.call("kernel32", "CloseHandle", &[h]);
+        assert_eq!(read_host(&env.dir.path().join("System/Game.ini")), b"[A]\r\n", "game file untouched");
+        assert_eq!(read_host(&overlay.join("System/Game.ini")), b"[A]\r\nB=1\r\n");
+        // New files are created in the overlay and found by later lookups.
+        let log = env.cstr("New.log");
+        let h = env.call("kernel32", "CreateFileA", &[log, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0]);
+        env.call("kernel32", "CloseHandle", &[h]);
+        assert!(overlay.join("System/New.log").exists());
+        assert!(!env.dir.path().join("System/New.log").exists());
+        assert_ne!(env.call("kernel32", "GetFileAttributesA", &[log]), INVALID_FILE_ATTRIBUTES);
+        // Game files cannot be deleted through the overlay.
+        assert_eq!(env.call("kernel32", "DeleteFileA", &[name]), 1, "the overlay copy is deleted");
+        assert_eq!(env.call("kernel32", "DeleteFileA", &[name]), 0, "the game file is protected");
+        assert!(env.dir.path().join("System/Game.ini").exists());
     }
 
     #[test]

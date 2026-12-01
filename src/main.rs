@@ -34,7 +34,12 @@ const USAGE: &str = "usage:
       --data <dir>     where the game's file writes go (default:
                        ~/Library/Application Support/xiii-recomp)
       --in-place       write into the game directory instead
+      --cd <image|dir> disc image for the CD-ROM drive D:, or a directory
+                       with the disc images (the play disc XIII_CD2 is used)
       --threads <n>    lifting threads (default: all cores)
+      --fake-import DLL!Symbol=value[:argbytes]
+                       debugging aid: make an unimplemented import return
+                       `value` and pop `argbytes` (logged on every use)
       --verify         run Cranelift's IR verifier on every function";
 
 fn main() -> ExitCode {
@@ -88,6 +93,10 @@ fn run_game(game: &Path, args: &[&str]) -> Result<()> {
             "--threads" => options.threads = iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.parse()?,
             "--data" => data = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
             "--in-place" => data = None,
+            "--cd" => options.cd = Some(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.into()),
+            "--fake-import" => {
+                options.fakes.push(iter.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?.to_string());
+            }
             "--" => {
                 options.args = iter.map(|s| s.to_string()).collect();
                 break;

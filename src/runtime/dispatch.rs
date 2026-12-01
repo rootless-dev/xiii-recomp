@@ -46,6 +46,10 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         unsafe { f(cpu) };
         return;
     }
+    if let Some(fake) = rt.fakes.get(&target) {
+        fake_import(cpu_ref, rt, fake);
+        return;
+    }
     if let Some(f) = rt.process.host_fn_at(target) {
         if rt.trace.imports {
             rt.trace.host_call(cpu_ref, target, f);
@@ -56,6 +60,30 @@ pub unsafe extern "C" fn xiii_dispatch(cpu: *mut Cpu, target: u32) {
         return;
     }
     unknown_target(cpu_ref, rt, target)
+}
+
+/// Returns the configured value from a `--fake-import`, saying so the
+/// first few times.
+fn fake_import(cpu: &mut Cpu, rt: &Runtime, fake: &super::FakeImport) {
+    let esp = cpu.regs[ESP];
+    let ret = rt.process.mem.read_u32(esp).unwrap_or(0);
+    let n = fake.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 || rt.trace.imports {
+        let args: Vec<String> = (0..fake.arg_bytes / 4)
+            .map(|i| format!("{:#x}", rt.process.mem.read_u32(esp + 4 + 4 * i).unwrap_or(0)))
+            .collect();
+        eprintln!(
+            "xiii-recomp: FAKE {}({}) -> {:#x} (from {})",
+            fake.name,
+            args.join(", "),
+            fake.value,
+            backtrace::describe(&rt.process, ret)
+        );
+    }
+    cpu.regs[crate::cpu::EAX] = fake.value;
+    cpu.ret_addr = ret;
+    cpu.ret_slot = esp;
+    cpu.regs[ESP] = esp + 4 + fake.arg_bytes;
 }
 
 fn unknown_target(cpu: &Cpu, rt: &Runtime, target: u32) -> ! {

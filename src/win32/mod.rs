@@ -84,6 +84,9 @@ pub struct ProcessConfig {
     /// Directory that receives the game's file writes, so that the game
     /// directory stays untouched (see `fs::FileSystem`).
     pub data_dir: Option<PathBuf>,
+    /// Raw image of the disc in the virtual CD-ROM drive `D:`; without one
+    /// the machine has no CD-ROM drive.
+    pub cd_image: Option<PathBuf>,
     pub env: Vec<(String, String)>,
 }
 
@@ -116,6 +119,7 @@ impl ProcessConfig {
             args: Vec::new(),
             registry_file: None,
             data_dir: None,
+            cd_image: None,
             env,
         }
     }
@@ -150,6 +154,23 @@ pub type ThreadStarter = Box<dyn Fn(Arc<Process>, Box<Cpu>, u32) + Send + Sync>;
 /// receives the calling thread's CPU and the module base.
 pub type ModuleInitializer = Box<dyn Fn(&mut Cpu, u32) + Send + Sync>;
 
+/// A CD-ROM drive holding a disc image.
+pub struct CdDrive {
+    /// Drive letter, upper case.
+    pub letter: char,
+    pub disc: crate::disc::Disc,
+}
+
+impl CdDrive {
+    /// Whether a root path such as `D:\` or `d:` names this drive.
+    pub fn is_root(&self, root: &str) -> bool {
+        let mut chars = root.chars();
+        chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&self.letter))
+            && chars.next() == Some(':')
+            && matches!(chars.as_str(), "" | "\\" | "/")
+    }
+}
+
 /// Named synchronization objects and the lock that guards every wait.
 #[derive(Default)]
 pub struct SyncNames {
@@ -181,6 +202,8 @@ pub struct Process {
     pub error_mode: AtomicU32,
     /// Modules that called `DisableThreadLibraryCalls`.
     pub no_thread_calls: Mutex<std::collections::HashSet<u32>>,
+    /// The virtual CD-ROM drive, when a disc image is configured.
+    pub cdrom: Option<CdDrive>,
     thread_starter: Mutex<Option<ThreadStarter>>,
     module_initializer: OnceLock<ModuleInitializer>,
     self_ref: Weak<Process>,
@@ -218,6 +241,10 @@ impl Process {
         }
         let registry = regstore::RegistryStore::open(config.registry_file.clone()).context("loading the registry")?;
         let env = config.env.clone();
+        let cdrom = match &config.cd_image {
+            Some(image) => Some(CdDrive { letter: 'D', disc: crate::disc::Disc::open(image)? }),
+            None => None,
+        };
         Ok(Arc::new_cyclic(|weak| Process {
             mem,
             loader: RwLock::new(loader),
@@ -240,6 +267,7 @@ impl Process {
             unhandled_filter: AtomicU32::new(0),
             error_mode: AtomicU32::new(0),
             no_thread_calls: Mutex::new(Default::default()),
+            cdrom,
             thread_starter: Mutex::new(None),
             module_initializer: OnceLock::new(),
             self_ref: weak.clone(),
@@ -254,7 +282,7 @@ impl Process {
             .fs
             .lock()
             .unwrap()
-            .resolve_existing(&guest_dir)
+            .resolve_in_game(&guest_dir)
             .map_err(|_| anyhow!("{} not found under {}", self.config.system_dir, self.config.game_dir.display()))?;
         let mut loader = self.loader.write().unwrap();
         loader.load_game(&self.mem, &host_dir, &guest_dir, names)?;

@@ -22,13 +22,16 @@ use super::code::{Code, FunctionInfo};
 use super::dispatch;
 use super::trace::Trace;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     pub trace: Trace,
     /// Run Cranelift's verifier on every function.
     pub verify: bool,
     /// Worker threads; 0 uses every available core.
     pub threads: usize,
+    /// Import stubs that calls must reach through dispatch rather than
+    /// directly (the runtime overrides them).
+    pub dispatched_stubs: HashSet<u32>,
 }
 
 /// What the pipeline did.
@@ -147,7 +150,7 @@ pub fn build(process: &Arc<Process>, options: &Options) -> Result<(Code, Stats)>
         .iter()
         .flat_map(|m| m.analysis.functions.iter().map(move |f| m.base + f.entry))
         .collect();
-    let imports = import_symbols(process, &modules, &entries);
+    let imports = import_symbols(process, &modules, &entries, &options.dispatched_stubs);
     for m in &mut modules {
         m.switch_tables = switch_tables(m);
         m.code_pointers = m.analysis.code_pointers.iter().map(|&p| m.base + p).collect();
@@ -288,13 +291,21 @@ fn analyze_modules(process: &Process) -> Result<Vec<ModuleCode>> {
 
 /// Symbols for the import address table slots of every module: the host
 /// stub or the lifted guest function each slot was bound to.
-fn import_symbols(process: &Process, modules: &[ModuleCode], entries: &HashSet<u32>) -> HashMap<u32, String> {
+fn import_symbols(
+    process: &Process,
+    modules: &[ModuleCode],
+    entries: &HashSet<u32>,
+    dispatched: &HashSet<u32>,
+) -> HashMap<u32, String> {
     let loader = process.loader.read().unwrap();
     let mut out = HashMap::new();
     for m in modules {
         for import in &m.image.imports {
             let slot = m.base + import.iat_rva;
             let Ok(target) = process.mem.read_u32(slot) else { continue };
+            if dispatched.contains(&target) {
+                continue;
+            }
             if loader.stub_at(target).is_some() {
                 out.insert(slot, host_symbol(target));
             } else if entries.contains(&target) {
