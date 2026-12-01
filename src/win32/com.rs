@@ -36,8 +36,10 @@ use crate::mem::Fault;
 pub type Guid = [u8; 16];
 
 pub const S_OK: u32 = 0;
+pub const E_NOTIMPL: u32 = 0x8000_4001;
 pub const E_NOINTERFACE: u32 = 0x8000_4002;
 pub const E_POINTER: u32 = 0x8000_4003;
+pub const E_OUTOFMEMORY: u32 = 0x8007_000E;
 
 /// `{00000000-0000-0000-C000-000000000046}`.
 pub const IID_IUNKNOWN: Guid = guid(0x0000_0000, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
@@ -48,6 +50,13 @@ pub const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
     let b = d2.to_le_bytes();
     let c = d3.to_le_bytes();
     [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]]
+}
+
+/// Reads a GUID argument from guest memory.
+pub fn read_guid(ctx: &Ctx, addr: u32) -> Result<Guid, Fault> {
+    let mut guid = [0u8; 16];
+    ctx.mem().read_into(addr, &mut guid)?;
+    Ok(guid)
 }
 
 /// A COM interface implemented by the host.

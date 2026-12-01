@@ -26,7 +26,6 @@ pub mod dinput8;
 pub mod gdi32;
 pub mod guest_call;
 pub mod ui;
-pub mod ui_com;
 pub mod user32;
 
 mod advapi32;
@@ -84,8 +83,6 @@ fn register_all(table: &mut HostTable) {
     shell::register(table);
     mmtimer::register(table);
     winsock::register(table);
-    #[cfg(test)]
-    ui_com::tests::register(table);
 }
 
 /// How the guest process is set up.
@@ -237,8 +234,6 @@ pub struct Process {
     guest_invoker: RwLock<Option<Arc<dyn guest_call::GuestInvoker>>>,
     /// Windows, messages, GDI and input.
     pub ui: ui::UiState,
-    /// Host COM objects of the input and UI interfaces (DirectInput).
-    pub ui_com: ui_com::ComRegistry,
 }
 
 impl Process {
@@ -308,7 +303,6 @@ impl Process {
             self_ref: weak.clone(),
             guest_invoker: RwLock::new(None),
             ui: ui::UiState::default(),
-            ui_com: ui_com::ComRegistry::default(),
         }))
     }
 

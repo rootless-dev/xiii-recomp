@@ -9,17 +9,20 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use std::sync::Arc;
+
 use super::abi::{Ctx, stdcall};
-use super::ui_com::{self as com, Guid, InterfaceDef, guid, read_guid, register_interface};
+use super::com::{self, Guid, Interface, guid, read_guid};
 use super::guest_call::CallConv;
 use super::kernel32::{Enc, write_u32s};
-use super::table::HostTable;
+use super::table::{HostFn, HostTable};
 use super::user32;
 use crate::mem::Fault;
 
-pub static IDIRECTINPUT8: InterfaceDef = InterfaceDef {
+pub static IDIRECTINPUT8: Interface = Interface {
     dll: "dinput8",
     name: "IDirectInput8A",
+    iids: &[IID_IDIRECTINPUT8A, IID_IDIRECTINPUT8W],
     methods: &[
         "QueryInterface",
         "AddRef",
@@ -35,9 +38,10 @@ pub static IDIRECTINPUT8: InterfaceDef = InterfaceDef {
     ],
 };
 
-pub static IDIRECTINPUTDEVICE8: InterfaceDef = InterfaceDef {
+pub static IDIRECTINPUTDEVICE8: Interface = Interface {
     dll: "dinput8",
     name: "IDirectInputDevice8A",
+    iids: &[IID_IDIRECTINPUTDEVICE8A],
     methods: &[
         "QueryInterface",
         "AddRef",
@@ -74,9 +78,18 @@ pub static IDIRECTINPUTDEVICE8: InterfaceDef = InterfaceDef {
     ],
 };
 
+/// Registers one implementation per method of `interface`, in vtable
+/// order.
+fn register_methods(t: &mut HostTable, interface: &Interface, impls: &[HostFn]) {
+    assert_eq!(interface.methods.len(), impls.len(), "{}: one implementation per method", interface.name);
+    for (method, f) in interface.methods.iter().zip(impls) {
+        interface.register(t, method, *f);
+    }
+}
+
 pub fn register(t: &mut HostTable) {
     t.add("dinput8", "DirectInput8Create", stdcall!(direct_input8_create));
-    register_interface(
+    register_methods(
         t,
         &IDIRECTINPUT8,
         &[
@@ -93,7 +106,7 @@ pub fn register(t: &mut HostTable) {
             stdcall!(configure_devices),
         ],
     );
-    register_interface(
+    register_methods(
         t,
         &IDIRECTINPUTDEVICE8,
         &[
@@ -325,7 +338,7 @@ fn direct_input8_create(ctx: &mut Ctx, _instance: u32, version: u32, riid: u32, 
         return Ok(com::E_NOINTERFACE);
     }
     let process = ctx.process;
-    let Some(this) = process.ui_com.create(process, &IDIRECTINPUT8, &[IID_IDIRECTINPUT8A, IID_IDIRECTINPUT8W], Root) else {
+    let Some(this) = process.com.create(process, &IDIRECTINPUT8, Arc::new(Root)) else {
         return Ok(com::E_OUTOFMEMORY);
     };
     ctx.mem().write_u32(out, this)?;
@@ -346,7 +359,7 @@ fn create_device(ctx: &mut Ctx, _this: u32, rguid: u32, out: u32, _outer: u32) -
         return Ok(DIERR_DEVICENOTREG);
     };
     let process = ctx.process;
-    let Some(device) = process.ui_com.create(process, &IDIRECTINPUTDEVICE8, &[IID_IDIRECTINPUTDEVICE8A], kind) else {
+    let Some(device) = process.com.create(process, &IDIRECTINPUTDEVICE8, Arc::new(kind)) else {
         return Ok(com::E_OUTOFMEMORY);
     };
     dinput(ctx).devices.insert(device, Device::new(kind));
@@ -420,8 +433,12 @@ fn configure_devices(_ctx: &mut Ctx, _this: u32, _cb: u32, _params: u32, _flags:
 }
 
 fn device_release(ctx: &mut Ctx, this: u32) -> u32 {
-    let (remaining, state) = ctx.process.ui_com.release(ctx.process, this);
-    if state.is_some() {
+    let com = &ctx.process.com;
+    if !com.is_live(this) {
+        return 0;
+    }
+    let remaining = com.release(ctx.process, this);
+    if remaining == 0 {
         dinput(ctx).devices.remove(&this);
     }
     remaining
