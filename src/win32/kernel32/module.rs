@@ -383,7 +383,9 @@ mod tests {
         let d3d_base = env.call("kernel32", "LoadLibraryA", &[d3d]);
         assert_ne!(d3d_base, 0);
         let create = env.cstr("Direct3DCreate8");
-        assert_eq!(env.call("kernel32", "GetProcAddress", &[d3d_base, create]), 0, "unimplemented host export");
+        assert_ne!(env.call("kernel32", "GetProcAddress", &[d3d_base, create]), 0);
+        let mute = env.cstr("DebugSetMute");
+        assert_eq!(env.call("kernel32", "GetProcAddress", &[d3d_base, mute]), 0, "unimplemented host export");
         let k32 = env.cstr("kernel32");
         let k32_base = env.call("kernel32", "LoadLibraryA", &[k32]);
         let gtc = env.cstr("GetTickCount");

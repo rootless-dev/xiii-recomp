@@ -65,6 +65,7 @@ fn register_all(table: &mut HostTable) {
     shlwapi::register(table);
     ole32::register(table);
     com::register(table);
+    crate::d3d8::register(table);
 }
 
 /// How the guest process is set up.
