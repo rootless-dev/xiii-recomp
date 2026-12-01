@@ -121,6 +121,28 @@ pub fn extract(set: &DiscSet, language: &str, out: &Path) -> Result<Summary> {
     Ok(summary)
 }
 
+/// Extracts every cabinet entry with this file index into `out`, whatever its
+/// file group, under the entry's base name. Diagnostic aid for files the
+/// normal extraction skips (installer internals such as system drivers).
+pub fn extract_entry(set: &DiscSet, index: usize, out: &Path) -> Result<PathBuf> {
+    let cabinet = set.cabinet()?;
+    let entry = cabinet
+        .files
+        .get(index)
+        .filter(|e| e.is_valid())
+        .with_context(|| format!("no valid cabinet entry {index}"))?;
+    let name = entry.path.rsplit(['\\', '/']).next().unwrap_or_default();
+    ensure!(!name.is_empty(), "cabinet entry {index} has no name");
+    let target = safe_join(out, name)?;
+    let mut writer = create(&target)?;
+    let mut open = |volume: u16| set.open_volume(volume);
+    cabinet
+        .extract(entry, &mut open, &mut writer)
+        .with_context(|| format!("extracting {}", entry.path))?;
+    writer.flush()?;
+    Ok(target)
+}
+
 fn create(target: &Path) -> Result<BufWriter<File>> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;

@@ -13,6 +13,7 @@ mod loader;
 mod mem;
 mod pe;
 mod runtime;
+mod sector_scan;
 mod win32;
 mod window_test;
 
@@ -26,7 +27,12 @@ const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents
   xiii-recomp extract <discs-dir> <out-dir> [English|French|Spanish]
                                              rebuild the installed game tree
-  xiii-recomp pe <file>                      describe a game executable or DLL
+  xiii-recomp extract-entry <discs-dir> <out-dir> <index>...
+                                             extract cabinet entries by file index,
+                                             whatever their file group
+  xiii-recomp scan-sectors <image.bin>...    check every raw sector's sync, address,
+                                             mode, EDC and ECC; list the anomalies
+  xiii-recomp pe <file>                     describe a game executable or DLL
   xiii-recomp analyze <file>... [--json <out>] [--unexplained <n>]
                                              find functions and blocks, report coverage
   xiii-recomp imports <game-dir>             list the system imports the game needs
@@ -56,7 +62,9 @@ const USAGE: &str = "usage:
       --exit-after <s> end the process after this many seconds
       --sound          start the game's audio subsystem (sound output is
                        not implemented yet, so by default the game gets
-                       the engine's -nosound switch)";
+                       the engine's -nosound switch)
+      XIII_RECOMP_DUMP_CODE=<dir> in the environment saves every block of
+                       run-time code, as lifted, into <dir>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,6 +87,17 @@ fn run(args: &[String]) -> Result<()> {
             let summary = extract::extract(&set, language, Path::new(out))?;
             println!("extracted {} files, {} bytes, all checksums ok", summary.files, summary.bytes);
             Ok(())
+        }
+        ["extract-entry", discs, out, indices @ ..] if !indices.is_empty() => {
+            let set = extract::DiscSet::open(Path::new(discs))?;
+            for index in indices {
+                let target = extract::extract_entry(&set, index.parse()?, Path::new(out))?;
+                println!("{index}: {}", target.display());
+            }
+            Ok(())
+        }
+        ["scan-sectors", images @ ..] if !images.is_empty() => {
+            images.iter().try_for_each(|image| sector_scan::scan(Path::new(image)))
         }
         ["pe", file] => pe_info(Path::new(file)),
         ["analyze", rest @ ..] if !rest.is_empty() => analyze(rest),
