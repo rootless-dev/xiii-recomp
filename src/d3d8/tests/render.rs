@@ -949,6 +949,62 @@ fn vertex_shader_outline_like_the_game() {
 }
 
 #[test]
+fn fixed_function_declaration_with_two_streams() {
+    // Like D3DDrv's FShaderDeclaration shaders: no function, a position
+    // and colour in stream 0, texture coordinates in stream 1, indexed
+    // static buffers and a base vertex index.
+    let h = Harness::new(4, 4, false);
+    h.clear(0);
+    h.plain();
+    let decl = [
+        0x2000_0000,              // STREAM(0)
+        0x4000_0000 | 2 << 16,    // v0: FLOAT3 position
+        0x4000_0000 | 4 << 16 | 5, // v5: D3DCOLOR diffuse
+        0x2000_0001,              // STREAM(1)
+        0x4000_0000 | 1 << 16 | 7, // v7: FLOAT2 texture coordinate 0
+        0xffff_ffff,
+    ];
+    let handle = h.dev.create_vertex_shader(&decl, None).unwrap();
+    assert_eq!(h.dev.set_vertex_shader(handle), D3D_OK);
+    let mut proj = IDENTITY;
+    proj[0] = 0.5;
+    proj[5] = 0.5;
+    h.dev.set_transform(TS_PROJECTION, &proj);
+    let tex = h.texture_argb(2, 1, &[0xffff0000, 0xff00ff00]);
+    h.dev.set_texture(0, Some(tex));
+    h.dev.set_texture_stage_state(0, tss::COLOROP, top::MODULATE);
+    h.dev.set_texture_stage_state(0, tss::COLORARG1, ta::TEXTURE);
+    h.dev.set_texture_stage_state(0, tss::COLORARG2, ta::DIFFUSE);
+    // Two dummy vertices precede the quad: the base vertex index skips them.
+    let mut s0 = Verts::default().fs(&[9.0, 9.0, 9.0]).u(0).fs(&[9.0, 9.0, 9.0]).u(0);
+    let mut s1 = Verts::default().fs(&[0.0, 0.0, 0.0, 0.0]);
+    for (x, y, u) in [(-2.0f32, 2.0f32, 0.0f32), (2.0, 2.0, 1.0), (-2.0, -2.0, 0.0), (2.0, -2.0, 1.0)] {
+        s0 = s0.fs(&[x, y, 0.5]).u(0xff808080);
+        s1 = s1.fs(&[u, 0.0]);
+    }
+    let mem = h.env.mem();
+    let vb0 = h.dev.create_buffer(BufferKind::Vertex, s0.0.len() as u32, USAGE_WRITEONLY, 0, POOL_MANAGED).unwrap();
+    let vb1 = h.dev.create_buffer(BufferKind::Vertex, s1.0.len() as u32, USAGE_WRITEONLY, 0, POOL_MANAGED).unwrap();
+    let ib = h.dev.create_buffer(BufferKind::Index, 12, USAGE_WRITEONLY, fmt::INDEX16, POOL_MANAGED).unwrap();
+    mem.write_bytes(vb0.lock(0, 0, 0).unwrap(), &s0.0).unwrap();
+    vb0.unlock().unwrap();
+    mem.write_bytes(vb1.lock(0, 0, 0).unwrap(), &s1.0).unwrap();
+    vb1.unlock().unwrap();
+    let idx: Vec<u8> = [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+    mem.write_bytes(ib.lock(0, 0, 0).unwrap(), &idx).unwrap();
+    ib.unlock().unwrap();
+    h.dev.set_stream_source(0, Some(vb0), 16);
+    h.dev.set_stream_source(1, Some(vb1), 8);
+    h.dev.set_indices(Some(ib), 2);
+    assert_eq!(h.dev.draw_indexed_primitive(PT_TRIANGLELIST, 0, 4, 0, 2), D3D_OK);
+    let px = h.rgb();
+    assert_near(px[0], 0x800000, 1);
+    assert_near(px[1], 0x800000, 1);
+    assert_near(px[2], 0x008000, 1);
+    assert_near(px[15], 0x008000, 1);
+}
+
+#[test]
 fn present_draws_into_an_attached_metal_layer() {
     use objc2_core_foundation::CGSize;
     use objc2_quartz_core::CAMetalLayer;
