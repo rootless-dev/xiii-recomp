@@ -5,6 +5,7 @@ mod extract;
 mod import_names;
 mod inventory;
 mod ishield;
+mod lift;
 mod loader;
 mod mem;
 mod pe;
@@ -23,7 +24,8 @@ const USAGE: &str = "usage:
   xiii-recomp analyze <file>... [--json <out>] [--unexplained <n>]
                                              find functions and blocks, report coverage
   xiii-recomp imports <game-dir>             list the system imports the game needs
-  xiii-recomp load <game-dir>                map the game modules and show the load map";
+  xiii-recomp load <game-dir>                map the game modules and show the load map
+  xiii-recomp lift <file>                    lift every function of a DLL and report coverage";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +56,7 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         ["load", game] => load_map(Path::new(game)),
+        ["lift", file] => lift_survey(Path::new(file)),
         _ => bail!("{USAGE}"),
     }
 }
@@ -109,6 +112,16 @@ fn load_map(game: &Path) -> Result<()> {
     let stubs = loader.stubs();
     let missing = stubs.iter().filter(|s| !s.implemented).count();
     println!("{} host import stubs bound, {missing} of them traps", stubs.len());
+    Ok(())
+}
+
+fn lift_survey(file: &Path) -> Result<()> {
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    let image = pe::Image::parse(name, &std::fs::read(file)?)?;
+    let mut jit = lift::JitLifter::new()?;
+    let survey = lift::survey::lift_module(&mut jit, &image);
+    jit.finalize()?;
+    print!("{name}: {}", survey.summary());
     Ok(())
 }
 

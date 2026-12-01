@@ -5,9 +5,17 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
 flate2 = "1.1.11"
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel"] }
 libc = "0.2.191"
 md-5 = "0.11.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+
+[dev-dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel", "code_asm"] }
