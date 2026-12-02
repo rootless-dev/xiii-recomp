@@ -60,6 +60,8 @@ pub enum InstallError {
     NeedsGameFolder(Problem),
     /// Something else is in the way at the destination.
     Occupied(PathBuf),
+    /// The runtime executable to put into the bundle is not there.
+    MissingRuntime(PathBuf),
     Failed(anyhow::Error),
 }
 
@@ -69,6 +71,9 @@ impl InstallError {
             InstallError::Invalid(problem) => problem.summary(),
             InstallError::NeedsGameFolder(_) => "The game files inside the installed app are missing or damaged.".into(),
             InstallError::Occupied(path) => format!("There is already a different app at {}.", path.display()),
+            InstallError::MissingRuntime(path) => {
+                format!("The installer is incomplete: the game runtime {} is missing.", path.display())
+            }
             InstallError::Failed(error) => format!("The app could not be written: {error:#}."),
         }
     }
@@ -78,6 +83,7 @@ impl InstallError {
             InstallError::Invalid(problem) => problem.advice(),
             InstallError::NeedsGameFolder(_) => "Choose the game folder again to rebuild the app.".into(),
             InstallError::Occupied(_) => "Move it elsewhere, or choose another location for the game.".into(),
+            InstallError::MissingRuntime(_) => "Get a complete copy of the XIII Recompiler app and try again.".into(),
             InstallError::Failed(_) => {
                 "Check that the destination folder is writable and has enough free space, then try again.".into()
             }
@@ -129,7 +135,7 @@ pub fn install_validated(
     progress: &mut dyn FnMut(Stage),
 ) -> Result<Outcome, InstallError> {
     if !runtime.is_file() {
-        return Err(anyhow!("the game runtime is missing ({})", runtime.display()).into());
+        return Err(InstallError::MissingRuntime(runtime.to_path_buf()));
     }
     if destination.exists() && !bundle::is_game_bundle(destination) {
         return Err(InstallError::Occupied(destination.to_path_buf()));
@@ -219,7 +225,7 @@ pub fn recompile(bundle_path: &Path, runtime: &Path, progress: &mut dyn FnMut(St
         return Err(anyhow!("{} is not a game app made by this installer", bundle_path.display()).into());
     }
     if !runtime.is_file() {
-        return Err(anyhow!("the game runtime is missing ({})", runtime.display()).into());
+        return Err(InstallError::MissingRuntime(runtime.to_path_buf()));
     }
     let installed = crate::places::describe(bundle_path);
     if let Err(problem) = installed.game {
@@ -341,7 +347,7 @@ mod tests {
     fn missing_runtime_is_an_error() {
         let (f, source, _, destination) = setup("noruntime");
         let error = install(&source, &destination, &f.root.join("nothing"), &mut |_| {}).unwrap_err();
-        assert!(matches!(error, InstallError::Failed(_)));
+        assert!(matches!(error, InstallError::MissingRuntime(_)));
         assert!(!destination.exists());
     }
 
