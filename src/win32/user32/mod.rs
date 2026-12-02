@@ -288,6 +288,7 @@ pub enum HostAction {
     Moved { hwnd: u32, x: i32, y: i32 },
     Focus { hwnd: u32, active: bool },
     Close { hwnd: u32 },
+    Restore { hwnd: u32 },
 }
 
 #[derive(Debug)]

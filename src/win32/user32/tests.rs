@@ -622,6 +622,46 @@ fn host_notifications_resize_activate_and_close() {
     assert_eq!(msgs[close - 1], WM_SYSCOMMAND);
 }
 
+/// The engine minimises its full-screen window when the application loses
+/// the focus; when the user brings the game back, the host asks for the
+/// window to be restored, as a click on its taskbar button does: it is
+/// shown again, active and with the keyboard focus.
+#[test]
+fn a_window_minimised_on_focus_loss_is_restored_when_the_user_comes_back() {
+    let (mut env, _, log) = setup();
+    register_class(&mut env, "H", PROC, 0, 0, 0);
+    let a = create(&mut env, "H", "", WS_POPUP | WS_VISIBLE, (0, 0, 640, 480), 0, 0, 0);
+    pump(&mut env, vec![HostEvent::Focus { hwnd: a, active: true }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "GetFocus", &[]), a);
+
+    pump(&mut env, vec![HostEvent::Focus { hwnd: a, active: false }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), 0);
+    env.call("user32", "ShowWindow", &[a, SW_SHOWMINNOACTIVE]);
+    assert_ne!(env.call("user32", "IsIconic", &[a]), 0);
+    take(&log);
+
+    pump(&mut env, vec![HostEvent::Restore { hwnd: a }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "IsIconic", &[a]), 0);
+    assert_ne!(env.call("user32", "IsWindowVisible", &[a]), 0);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), a);
+    assert_eq!(env.call("user32", "GetFocus", &[]), a);
+    let msgs = take(&log);
+    assert!(msgs.iter().any(|m| m.1 == WM_SYSCOMMAND && m.2 == SC_RESTORE));
+    assert!(msgs.iter().any(|m| m.1 == WM_ACTIVATEAPP && m.2 == 1));
+    assert!(msgs.iter().any(|m| m.1 == WM_SETFOCUS));
+
+    // A window that is still visible is just activated again.
+    pump(&mut env, vec![HostEvent::Focus { hwnd: a, active: false }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), 0);
+    pump(&mut env, vec![HostEvent::Restore { hwnd: a }]);
+    peek(&mut env);
+    assert_eq!(env.call("user32", "GetActiveWindow", &[]), a);
+}
+
 /// Builds a `DLGTEMPLATE` with an OK (default) and a Cancel button, an
 /// edit and a list box.
 fn dialog_template(env: &mut TestEnv, visible: bool) -> u32 {

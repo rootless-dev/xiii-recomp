@@ -72,6 +72,10 @@ pub enum HostEvent {
     Focus { hwnd: u32, active: bool },
     /// The close button was pressed.
     Close { hwnd: u32 },
+    /// The user brought the application back (Dock icon, Command-Tab)
+    /// while this window was minimised: restore it, as a click on its
+    /// taskbar button does on Windows.
+    Restore { hwnd: u32 },
 }
 
 /// What a top-level guest window looks like on the host.
@@ -89,6 +93,9 @@ pub struct WindowSpec {
     /// Has a sizing border.
     pub resizable: bool,
     pub visible: bool,
+    /// Minimised by the guest: hidden on the host until the user brings
+    /// the application back.
+    pub minimized: bool,
     /// Covers the whole guest screen without a caption: shown borderless
     /// over the whole display.
     pub fullscreen: bool,

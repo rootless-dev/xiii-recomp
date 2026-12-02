@@ -665,6 +665,7 @@ pub fn pump_events(ctx: &Ctx, events: Vec<HostEvent>) {
                     route(&mut u, *hwnd, HostAction::Focus { hwnd: *hwnd, active: *active })
                 }
                 HostEvent::Close { hwnd } => route(&mut u, *hwnd, HostAction::Close { hwnd: *hwnd }),
+                HostEvent::Restore { hwnd } => route(&mut u, *hwnd, HostAction::Restore { hwnd: *hwnd }),
             }
         }
     }
@@ -715,6 +716,17 @@ pub fn apply_host_action(ctx: &mut Ctx, action: HostAction) {
         }
         HostAction::Close { hwnd } => {
             send(ctx, hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        }
+        HostAction::Restore { hwnd } => {
+            // What the taskbar does for a click on a minimised window's
+            // button: the window restores itself (DefWindowProc shows it
+            // with SW_RESTORE, which activates it).
+            let minimized = user(ctx).window(hwnd).is_some_and(|w| w.style & WS_MINIMIZE != 0);
+            if minimized {
+                send(ctx, hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            } else {
+                set_active(ctx, hwnd, false);
+            }
         }
     }
 }

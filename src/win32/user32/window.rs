@@ -628,6 +628,7 @@ pub fn sync_host(ctx: &Ctx, hwnd: u32) {
             caption,
             resizable: w.style & WS_THICKFRAME != 0,
             visible: visible && w.style & WS_MINIMIZE == 0,
+            minimized: visible && w.style & WS_MINIMIZE != 0,
             fullscreen,
         }
     };
@@ -916,6 +917,12 @@ pub fn show_window(ctx: &mut Ctx, hwnd: u32, cmd: u32) -> bool {
         }
     }
     set_window_pos(ctx, hwnd, HWND_TOP, new_rect.left, new_rect.top, new_rect.width(), new_rect.height(), swp);
+    // SetWindowPos only activates a window it shows; a window that was
+    // already visible (minimised windows are) is activated by the commands
+    // that activate, such as SW_RESTORE.
+    if was_visible && showing && !is_child && swp & SWP_NOACTIVATE == 0 && window_exists(ctx, hwnd) {
+        input::set_active(ctx, hwnd, false);
+    }
     was_visible
 }
 
