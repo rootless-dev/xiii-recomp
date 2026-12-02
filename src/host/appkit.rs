@@ -8,20 +8,23 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
-    NSBackingStoreType, NSCursor, NSEvent, NSEventMask, NSEventType, NSPasteboard,
-    NSPasteboardTypeString, NSResponder, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationPresentationOptions, NSBackingStoreType, NSCursor, NSEvent, NSEventMask, NSEventType, NSPasteboard,
+    NSPasteboardTypeString, NSResponder, NSRunningApplication, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace,
-    CGDataProvider, CGEvent, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGWarpMouseCursorPosition,
+    CGDataProvider, CGEvent, CGEventSource, CGEventSourceStateID, CGEventType, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSNotification, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CALayer, CAMetalLayer, CATransaction, kCAFilterNearest, kCAGravityResize};
@@ -99,6 +102,151 @@ impl WindowDelegate {
     }
 }
 
+define_class!(
+    /// Follows the application's activation: which application takes the
+    /// front, and the game coming back (Dock click, Command-Tab).
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "XiiiRecompAppDelegate"]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn application_did_become_active(&self, _notification: &NSNotification) {
+            println!("xiii-recomp: the game is the active application ({}; {})", uptime(), last_user_input());
+            WAS_ACTIVE.set(true);
+            update_presentation(mtm());
+            // AppKit picks the key window once the activation is complete.
+            DispatchQueue::main().exec_async(bring_back);
+        }
+
+        #[unsafe(method(applicationDidResignActive:))]
+        fn application_did_resign_active(&self, _notification: &NSNotification) {
+            println!("xiii-recomp: the game is no longer the active application ({})", uptime());
+        }
+
+        /// A click on the Dock icon (or `open`) while the game runs.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn application_should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            println!("xiii-recomp: the game was reopened (Dock icon) ({})", uptime());
+            bring_back();
+            false
+        }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(workspaceDidActivateApplication:))]
+        fn workspace_did_activate_application(&self, notification: &NSNotification) {
+            let app = notification.userInfo().and_then(|info| info.objectForKey(unsafe { NSWorkspaceApplicationKey }));
+            let app = app.and_then(|a| a.downcast::<NSRunningApplication>().ok());
+            if let Some(app) = app
+                && app.processIdentifier() != std::process::id() as i32
+            {
+                println!(
+                    "xiii-recomp: {} became the active application ({}; {})",
+                    describe_app(&app),
+                    uptime(),
+                    last_user_input()
+                );
+            }
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// "Finder (com.apple.finder, pid 512)".
+fn describe_app(app: &NSRunningApplication) -> String {
+    let name = app.localizedName().map_or_else(|| "an application".to_string(), |n| n.to_string());
+    match app.bundleIdentifier() {
+        Some(id) => format!("{name} ({id}, pid {})", app.processIdentifier()),
+        None => format!("{name} (pid {})", app.processIdentifier()),
+    }
+}
+
+/// What to do when the user brings the game back to the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Comeback {
+    /// A window is visible and has the keyboard: nothing.
+    Nothing,
+    /// A visible window is not key: make it key.
+    MakeKey(u32),
+    /// Every window is minimised: ask the guest to restore one.
+    Restore(u32),
+}
+
+/// Per window: guest handle, visible on the host, key, minimised by the
+/// guest. The most recent window (highest handle) is preferred.
+fn comeback(windows: &[(u32, bool, bool, bool)]) -> Comeback {
+    if windows.iter().any(|&(_, visible, key, _)| visible && key) {
+        return Comeback::Nothing;
+    }
+    if let Some(&(hwnd, ..)) = windows.iter().filter(|w| w.1).max_by_key(|w| w.0) {
+        return Comeback::MakeKey(hwnd);
+    }
+    match windows.iter().filter(|w| w.3).max_by_key(|w| w.0) {
+        Some(&(hwnd, ..)) => Comeback::Restore(hwnd),
+        None => Comeback::Nothing,
+    }
+}
+
+/// Shows the game again when the user comes back to it (Dock icon,
+/// Command-Tab, `open`). The engine minimises its full-screen window when
+/// it loses the focus; on Windows the taskbar button brings it back, here
+/// the guest is asked to restore it, which shows and activates it.
+fn bring_back() {
+    let windows: Vec<(u32, bool, bool, bool)> = WINDOWS.with_borrow(|windows| {
+        windows.iter().map(|(&h, w)| (h, w.window.isVisible(), w.window.isKeyWindow(), w.spec.minimized)).collect()
+    });
+    match comeback(&windows) {
+        Comeback::Nothing => {}
+        Comeback::MakeKey(hwnd) => {
+            let window = WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| w.window.clone()));
+            if let Some(window) = window {
+                println!("xiii-recomp: window {hwnd:#x} takes the keyboard again");
+                window.makeKeyAndOrderFront(None);
+            }
+        }
+        Comeback::Restore(hwnd) => {
+            println!("xiii-recomp: window {hwnd:#x} restored (the game was brought back) ({})", uptime());
+            push_event(HostEvent::Restore { hwnd });
+        }
+    }
+}
+
+/// "12.3 s": time since the host started, for the activation lines of the
+/// log (which otherwise has no times).
+fn uptime() -> String {
+    format!("{:.1} s", START.get_or_init(Instant::now).elapsed().as_secs_f64())
+}
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// "last click 0.2 s ago, last key 3.1 s ago": when the user last clicked
+/// or typed anywhere, to tell an application switch the user made from
+/// one the system made.
+fn last_user_input() -> String {
+    let since =
+        |kind: CGEventType| CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, kind);
+    let click = [CGEventType::LeftMouseDown, CGEventType::RightMouseDown, CGEventType::OtherMouseDown]
+        .into_iter()
+        .map(since)
+        .fold(f64::INFINITY, f64::min);
+    format!("last click {click:.1} s ago, last key {:.1} s ago", since(CGEventType::KeyDown))
+}
+
+/// The application in front, described for the log.
+fn frontmost_app() -> String {
+    NSWorkspace::sharedWorkspace().frontmostApplication().map_or_else(|| "none".to_string(), |app| describe_app(&app))
+}
+
 /// A guest window on the host.
 struct HostWindow {
     window: Retained<GameWindow>,
@@ -124,6 +272,10 @@ thread_local! {
     static MODIFIERS: Cell<usize> = const { Cell::new(0) };
     /// GDI frames shown per window.
     static PRESENTED: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
+    /// The application delegate (AppKit holds it weakly).
+    static APP_DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
+    /// The game has been the active application at least once.
+    static WAS_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn mtm() -> MainThreadMarker {
@@ -154,7 +306,20 @@ pub fn run(guest: impl FnOnce() -> i32 + Send + 'static) -> ! {
     let mtm = MainThreadMarker::new().expect("host::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    unsafe {
+        NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
+            &delegate,
+            objc2::sel!(workspaceDidActivateApplication:),
+            Some(NSWorkspaceDidActivateApplicationNotification),
+            None,
+        );
+    }
+    APP_DELEGATE.set(Some(delegate));
+    START.get_or_init(Instant::now);
     app.finishLaunching();
+    println!("xiii-recomp: application started (in front: {})", frontmost_app());
     ACTIVE.store(true, Ordering::Release);
     std::thread::Builder::new()
         .name("guest".into())
@@ -325,11 +490,26 @@ fn window_changed(hwnd: u32, resized: bool) {
     }
     let event = WINDOWS.with_borrow_mut(|windows| {
         let w = windows.get_mut(&hwnd)?;
+        if !w.spec.visible {
+            return None;
+        }
+        if w.spec.fullscreen {
+            // Nobody moves or resizes a frameless window covering the
+            // display: a change is the window server applying a frame it
+            // computed earlier (for the window while it was hidden). The
+            // window goes back over the display.
+            let (content, _) = placement(&w.spec, &display::screen_map());
+            let frame = w.window.frameRectForContentRect(content);
+            if w.window.frame() != frame {
+                println!("xiii-recomp: window {hwnd:#x} was moved off the display; put back");
+                SUPPRESS.set(true);
+                w.window.setFrame_display(frame, true);
+                SUPPRESS.set(false);
+            }
+            return None;
+        }
         let bounds = w.view.bounds();
         if resized {
-            if w.spec.fullscreen {
-                return None;
-            }
             w.client = CGRect::new(CGPoint::new(0.0, 0.0), bounds.size);
             layout_layers(w);
             let width = (bounds.size.width / w.scale).round().max(1.0) as u32;
@@ -360,19 +540,26 @@ fn focus_changed(hwnd: u32, active: bool) {
         // AppKit resigns and restores the key window around style changes
         // and when another window is ordered out; only a loss that lasts
         // past the current event is reported.
+        // A window the guest hid or minimised itself loses the key status
+        // too; the guest already knows, and telling it the focus left would
+        // make it react to its own action (the engine, which minimises its
+        // window on a focus loss, would leave full screen and minimise
+        // again right after being restored).
         DispatchQueue::main().exec_async(move || {
-            let key = WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| w.window.isKeyWindow()));
-            if key == Some(false) {
+            let state =
+                WINDOWS.with_borrow(|windows| windows.get(&hwnd).map(|w| (w.window.isKeyWindow(), w.spec.visible)));
+            if state == Some((false, true)) {
                 // The game may pause while it is in the background; say why.
                 let app = NSApplication::sharedApplication(mtm());
                 let other = app.keyWindow().and_then(|k| window_of_ns(&k));
                 println!(
-                    "xiii-recomp: window {hwnd:#x} lost the keyboard focus ({})",
+                    "xiii-recomp: window {hwnd:#x} lost the keyboard focus ({}) ({})",
                     match other {
-                        _ if !app.isActive() => "another application is active".to_string(),
+                        _ if !app.isActive() => format!("another application is active: {}", frontmost_app()),
                         Some(h) => format!("window {h:#x} has it"),
                         None => "no window has it".to_string(),
-                    }
+                    },
+                    uptime()
                 );
                 // Focus that moved to another of the game's windows stays
                 // with the game: the mouse stays captured.
@@ -446,6 +633,12 @@ fn placement(spec: &WindowSpec, map: &ScreenMap) -> (CGRect, CGRect) {
     }
 }
 
+/// Hides the Dock and the menu bar while a window covers the display. The
+/// options only take effect while the game is the active application, and
+/// changing them from the background brings the game back to the front
+/// (seen when the engine minimises its window after the user switched
+/// away): they are applied only while active, again on becoming active,
+/// and only when they change.
 fn update_presentation(mtm: MainThreadMarker) {
     let fullscreen = WINDOWS.with_borrow(|windows| windows.values().any(|w| w.spec.visible && w.spec.fullscreen));
     let options = if fullscreen {
@@ -453,12 +646,46 @@ fn update_presentation(mtm: MainThreadMarker) {
     } else {
         NSApplicationPresentationOptions::Default
     };
-    NSApplication::sharedApplication(mtm).setPresentationOptions(options);
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isActive() && app.presentationOptions() != options {
+        app.setPresentationOptions(options);
+    }
+}
+
+/// Whether a window the guest shows asks for the game to come to the
+/// front. Only until the game has once been the active application: from
+/// then on only the user brings it back (as Windows keeps a background
+/// process's windows from taking the foreground). And never while it is
+/// already active: repeated requests from a game LaunchServices has just
+/// activated were followed, in about half the starts, by the application
+/// that was in front before (whatever launched it, or the one the user was
+/// in) taking the front back.
+fn should_request_activation(active: bool, was_active: bool) -> bool {
+    !active && !was_active
+}
+
+fn bring_forward(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    if should_request_activation(app.isActive(), WAS_ACTIVE.get()) {
+        request_activation(&app);
+    }
+}
+
+/// The user moved to another application: the game's windows stay behind
+/// it until the user comes back.
+fn in_background(mtm: MainThreadMarker) -> bool {
+    !NSApplication::sharedApplication(mtm).isActive() && WAS_ACTIVE.get()
 }
 
 #[allow(deprecated)]
-fn bring_forward(mtm: MainThreadMarker) {
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+fn request_activation(app: &NSApplication) {
+    if app.isActive() {
+        return;
+    }
+    println!("xiii-recomp: asking to become the active application (in front: {})", frontmost_app());
+    // `activate` needs macOS 14; the bundle runs on 13. From 14 on this is
+    // the same cooperative request.
+    app.activateIgnoringOtherApps(true);
 }
 
 fn create_window(mtm: MainThreadMarker, spec: &WindowSpec, content: CGRect) -> HostWindow {
@@ -513,6 +740,21 @@ pub fn sync_window(spec: WindowSpec) {
                 created = true;
                 create_window(mtm, &spec, content)
             });
+            if spec.minimized && !created {
+                // Windows parks a minimised window far off the screen; the
+                // window server would clamp that position and report the
+                // clamp later as a move. The window keeps the frame it had
+                // and is only hidden.
+                if w.window.isVisible() {
+                    println!("xiii-recomp: window {:#x} minimised ({})", spec.hwnd, uptime());
+                }
+                w.spec.visible = false;
+                w.spec.minimized = true;
+                SUPPRESS.set(true);
+                w.window.orderOut(None);
+                SUPPRESS.set(false);
+                return false;
+            }
             let resized = w.spec.width != spec.width || w.spec.height != spec.height || created;
             if spec.fullscreen != w.spec.fullscreen || (created && spec.fullscreen) {
                 let native = display::native_mode();
@@ -548,12 +790,22 @@ pub fn sync_window(spec: WindowSpec) {
             }
             if spec.visible {
                 if !w.window.isVisible() {
-                    w.window.makeKeyAndOrderFront(None);
+                    if in_background(mtm) {
+                        // Not over the application the user is working in.
+                        println!("xiii-recomp: window {:#x} shown behind the active application", spec.hwnd);
+                        w.window.orderBack(None);
+                    } else {
+                        println!("xiii-recomp: window {:#x} shown", spec.hwnd);
+                        w.window.makeKeyAndOrderFront(None);
+                    }
                     created = true;
                 } else if was_key && !w.window.isKeyWindow() {
                     w.window.makeKeyWindow();
                 }
             } else {
+                if w.window.isVisible() {
+                    println!("xiii-recomp: window {:#x} hidden", spec.hwnd);
+                }
                 w.window.orderOut(None);
             }
             SUPPRESS.set(false);
@@ -570,6 +822,9 @@ pub fn destroy_window(hwnd: u32) {
     on_main(move |mtm| {
         let removed = WINDOWS.with_borrow_mut(|windows| windows.remove(&hwnd));
         if let Some(w) = removed {
+            if w.window.isVisible() {
+                println!("xiii-recomp: window {hwnd:#x} closed");
+            }
             w.window.setDelegate(None);
             w.window.orderOut(None);
         }
@@ -584,6 +839,10 @@ pub fn activate_window(hwnd: u32) {
         // Ordered front outside the borrow: the delegate may report a move.
         let window = WINDOWS.with_borrow(|windows| windows.get(&hwnd).filter(|w| w.spec.visible).map(|w| w.window.clone()));
         if let Some(window) = window {
+            if in_background(mtm) {
+                // Becomes key when the user brings the game back.
+                return;
+            }
             window.makeKeyAndOrderFront(None);
             bring_forward(mtm);
         }
@@ -753,7 +1012,9 @@ pub fn message_box(text: &str, caption: &str, buttons: &[&str], style: AlertStyl
         if CURSOR_HIDDEN.get() {
             NSCursor::unhide();
         }
-        bring_forward(mtm);
+        // A message box waits for an answer: it comes to the front even
+        // when the game is in the background.
+        request_activation(&NSApplication::sharedApplication(mtm));
         let response = alert.runModal();
         if CURSOR_HIDDEN.get() {
             NSCursor::hide();
@@ -826,6 +1087,33 @@ mod tests {
     use objc2_core_graphics::CGContext;
 
     use super::*;
+
+    #[test]
+    fn coming_back_restores_a_minimised_window_or_gives_the_keyboard_back() {
+        // (hwnd, visible, key, minimised)
+        assert_eq!(comeback(&[]), Comeback::Nothing);
+        assert_eq!(comeback(&[(1, true, true, false), (2, true, false, false)]), Comeback::Nothing);
+        assert_eq!(comeback(&[(1, true, false, false), (2, true, false, false)]), Comeback::MakeKey(2));
+        assert_eq!(comeback(&[(1, false, false, true), (2, false, false, false)]), Comeback::Restore(1));
+        assert_eq!(comeback(&[(1, false, false, true), (3, false, false, true)]), Comeback::Restore(3));
+        // A visible window wins over a minimised one.
+        assert_eq!(comeback(&[(1, true, false, false), (3, false, false, true)]), Comeback::MakeKey(1));
+        // Hidden but not minimised windows (a closed splash) stay hidden.
+        assert_eq!(comeback(&[(1, false, false, false)]), Comeback::Nothing);
+    }
+
+    #[test]
+    fn the_game_asks_for_the_front_only_before_it_was_ever_active() {
+        // Launched from a terminal: not active yet, asks.
+        assert!(should_request_activation(false, false));
+        // Activated by LaunchServices: asking again could hand the front
+        // back to the launcher.
+        assert!(!should_request_activation(true, false));
+        assert!(!should_request_activation(true, true));
+        // The user switched to another application: only the user brings
+        // the game back.
+        assert!(!should_request_activation(false, true));
+    }
 
     unsafe extern "C-unwind" {
         fn CGBitmapContextCreate(
