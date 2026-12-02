@@ -6662,8 +6662,11 @@ name = "xiii-installer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2",
  "futures",
  "gpui",
+ "objc2-app-kit",
+ "objc2-foundation",
  "xiii-game",
  "xiii-install",
 ]

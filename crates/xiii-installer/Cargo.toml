@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+block2 = "0.6"
 futures = "0.3"
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "block2"] }
+objc2-foundation = "0.3"
 xiii-game = { version = "0.1.0", path = "../xiii-game" }
 xiii-install = { version = "0.1.0", path = "../xiii-install" }

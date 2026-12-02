@@ -93,6 +93,8 @@ pub enum Event {
     /// A job ended; on success with the bundle as it is now.
     JobFinished(Result<Installed, InstallError>),
     OpenGame,
+    /// The system started the game, or says why it could not.
+    GameOpened(Result<(), String>),
     ShowInFinder,
     Recompile,
     Uninstall,
@@ -108,9 +110,14 @@ pub enum Effect {
     Inspect(PathBuf),
     Install { game: GameFolder, destination: PathBuf },
     Recompile(PathBuf),
+    /// Open the game bundle through LaunchServices, bringing it to the
+    /// front.
     Open(PathBuf),
     Reveal(PathBuf),
     Trash(PathBuf),
+    /// The installer's work is done: quit once the game has taken the
+    /// front, so that the installer never comes back in front of it.
+    QuitWhenInBackground,
 }
 
 pub struct Model {
@@ -196,6 +203,16 @@ impl Model {
                         }
                     }
                 }
+                vec![]
+            }
+            Event::GameOpened(Ok(())) => vec![Effect::QuitWhenInBackground],
+            Event::GameOpened(Err(reason)) => {
+                self.screen = Screen::Failed {
+                    notice: Notice::new(
+                        format!("XIII could not be opened ({}).", reason.trim_end_matches('.')),
+                        "Try opening it from the Finder. If it does not open there either, Recompile Game rebuilds it.",
+                    ),
+                };
                 vec![]
             }
             _ if working => vec![],
@@ -420,6 +437,27 @@ mod tests {
         assert_eq!(model.screen, Screen::Working { job: Job::Recompile, stage: Stage::Validating });
         model.update(Event::JobFinished(Ok(installed("/Applications/XIII.app"))));
         assert_eq!(model.screen, Screen::Finished { bundle, job: Job::Recompile });
+    }
+
+    #[test]
+    fn once_the_game_opens_the_installer_leaves_it_the_front() {
+        let bundle = PathBuf::from("/Applications/XIII.app");
+        let mut model = Model::new(Some(installed("/Applications/XIII.app")), PathBuf::from("/Applications"));
+        assert_eq!(model.update(Event::OpenGame), vec![Effect::Open(bundle)]);
+        // The installer stays where it is until the system answers.
+        assert!(matches!(model.screen, Screen::Installed { .. }));
+        assert_eq!(model.update(Event::GameOpened(Ok(()))), vec![Effect::QuitWhenInBackground]);
+    }
+
+    #[test]
+    fn a_game_that_does_not_open_says_why_and_the_installer_stays() {
+        let mut model = Model::new(Some(installed("/Applications/XIII.app")), PathBuf::from("/Applications"));
+        model.update(Event::OpenGame);
+        assert!(model.update(Event::GameOpened(Err("The application is damaged.".into()))).is_empty());
+        let Screen::Failed { notice } = &model.screen else { panic!("{:?}", model.screen) };
+        assert_eq!(notice.title, "XIII could not be opened (The application is damaged).");
+        model.update(Event::Back);
+        assert!(matches!(model.screen, Screen::Installed { .. }));
     }
 
     #[test]

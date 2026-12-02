@@ -14,13 +14,15 @@ use crate::ui::InstallerView;
 
 actions!(xiii_installer, [Quit]);
 
-const USAGE: &str = "usage: xiii-installer [<game folder>] [--exit-after <seconds>]";
+const USAGE: &str = "usage: xiii-installer [<game folder>] [--open <XIII.app>] [--exit-after <seconds>]";
 
 /// Command-line options.
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     /// A game folder to check at once, as if it had been chosen.
     pub folder: Option<PathBuf>,
+    /// A game bundle to open at once, as "Open Game" does.
+    pub open: Option<PathBuf>,
     /// Quit this long after the window opened (for unattended checks).
     pub exit_after: Option<Duration>,
 }
@@ -34,6 +36,7 @@ pub fn parse_options(args: &[String]) -> Result<Options> {
                 let seconds: f64 = iter.next().context("--exit-after needs a number of seconds")?.parse()?;
                 options.exit_after = Some(Duration::try_from_secs_f64(seconds)?);
             }
+            "--open" => options.open = Some(PathBuf::from(iter.next().context("--open needs a game bundle")?)),
             // Process serial numbers that older systems pass to apps.
             psn if psn.starts_with("-psn_") => {}
             other if other.starts_with('-') => bail!("unknown option {other}\n{USAGE}"),
@@ -79,21 +82,24 @@ pub fn run(options: Options) -> Result<()> {
         let window = match opened {
             Ok(window) => window,
             Err(error) => {
-                eprintln!("xiii-installer: opening the window failed: {error:#}");
+                say!(err: "xiii-installer: opening the window failed: {error:#}");
                 cx.quit();
                 return;
             }
         };
-        println!("xiii-installer: window open");
+        say!("xiii-installer: window open");
         cx.activate(true);
         if let Some(folder) = options.folder {
             window.update(cx, |view, _, cx| view.choose_folder(folder, cx)).ok();
+        }
+        if let Some(bundle) = options.open {
+            window.update(cx, |view, _, cx| view.open_game(bundle, cx)).ok();
         }
 
         if let Some(delay) = options.exit_after {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(delay).await;
-                println!("xiii-installer: quitting after {:.1} s (--exit-after)", delay.as_secs_f64());
+                say!("xiii-installer: quitting after {:.1} s (--exit-after)", delay.as_secs_f64());
                 cx.update(|cx| cx.quit()).ok();
             })
             .detach();

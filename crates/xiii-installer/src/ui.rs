@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use gpui::{
     AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, Hsla, PathPromptOptions, PromptLevel, Rgba,
     SharedString, Stateful, Subscription, Window, WindowAppearance, div, prelude::*, px, relative, rgb,
@@ -13,6 +13,7 @@ use xiii_install::install::{self, InstallError, Stage};
 use xiii_install::places::{self, Installed, Places};
 use xiii_install::validate;
 
+use crate::launch;
 use crate::model::{Effect, Event, Job, Model, Notice, Screen, format_size};
 
 /// Colours for one appearance.
@@ -84,7 +85,12 @@ pub struct InstallerView {
     places: Places,
     /// The runtime to put into game bundles, if the installer has one.
     runtime: Option<PathBuf>,
+    /// The window is the key window of the active application.
+    in_front: bool,
+    /// The game was opened: quit as soon as the installer is not in front.
+    quit_when_in_background: bool,
     _appearance: Subscription,
+    _activation: Subscription,
 }
 
 impl InstallerView {
@@ -92,7 +98,22 @@ impl InstallerView {
         let installed = places.find_installed();
         let model = Model::new(installed, places.default_install_dir());
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
-        InstallerView { model, places, runtime, _appearance: appearance }
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.in_front = window.is_window_active();
+            if !this.in_front && this.quit_when_in_background {
+                say!("xiii-installer: the game is in front; quitting");
+                cx.quit();
+            }
+        });
+        InstallerView {
+            model,
+            places,
+            runtime,
+            in_front: window.is_window_active(),
+            quit_when_in_background: false,
+            _appearance: appearance,
+            _activation: activation,
+        }
     }
 
     fn dispatch(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -102,7 +123,7 @@ impl InstallerView {
         }
         let after = self.model.screen.name();
         if after != before {
-            println!("xiii-installer: {after} screen");
+            say!("xiii-installer: {after} screen");
         }
         cx.notify();
     }
@@ -110,6 +131,11 @@ impl InstallerView {
     /// Takes `folder` as if the user had chosen it.
     pub fn choose_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.dispatch(Event::FolderChosen(folder), cx);
+    }
+
+    /// Opens a game bundle the way "Open Game" does.
+    pub fn open_game(&mut self, bundle: PathBuf, cx: &mut Context<Self>) {
+        self.carry_out(Effect::Open(bundle), cx);
     }
 
     /// A click handler that dispatches `event`.
@@ -148,7 +174,30 @@ impl InstallerView {
                     install::recompile(&bundle, &runtime, progress)
                 });
             }
-            Effect::Open(bundle) => cx.open_with_system(&bundle),
+            Effect::Open(bundle) => {
+                say!("xiii-installer: opening {}", bundle.display());
+                let (sender, answer) = oneshot::channel();
+                launch::open_app(&bundle, move |result| {
+                    let _ = sender.send(result);
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = answer.await.unwrap_or_else(|_| Err("no answer from the system".into()));
+                    if let Err(reason) = &result {
+                        say!(err: "xiii-installer: opening the game failed: {reason}");
+                    }
+                    this.update(cx, |view, cx| view.dispatch(Event::GameOpened(result), cx)).ok();
+                })
+                .detach();
+            }
+            Effect::QuitWhenInBackground => {
+                if self.in_front {
+                    say!("xiii-installer: the game is open; quitting once it is in front");
+                    self.quit_when_in_background = true;
+                } else {
+                    say!("xiii-installer: the game is open and in front; quitting");
+                    cx.quit();
+                }
+            }
             Effect::Reveal(bundle) => cx.reveal_path(&bundle),
             Effect::Trash(bundle) => {
                 let task = cx.background_executor().spawn(async move {
@@ -198,7 +247,7 @@ impl InstallerView {
                 });
                 let result = result.map(|outcome| {
                     if let Err(error) = places.remember(&outcome.bundle) {
-                        eprintln!("xiii-installer: remembering the install location: {error:#}");
+                        say!(err: "xiii-installer: remembering the install location: {error:#}");
                     }
                     places::describe(&outcome.bundle)
                 });
