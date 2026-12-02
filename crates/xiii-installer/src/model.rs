@@ -64,6 +64,21 @@ pub enum Screen {
     Failed { notice: Notice },
 }
 
+impl Screen {
+    /// The screen's name, for the log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Screen::Welcome { .. } => "welcome",
+            Screen::Checking { .. } => "checking",
+            Screen::Ready { .. } => "ready",
+            Screen::Working { .. } => "working",
+            Screen::Finished { .. } => "finished",
+            Screen::Installed { .. } => "installed",
+            Screen::Failed { .. } => "failed",
+        }
+    }
+}
+
 /// What happened.
 #[derive(Debug)]
 pub enum Event {

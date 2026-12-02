@@ -1,5 +1,6 @@
 //! Starts the installer: the application, its menu and its window.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -13,10 +14,14 @@ use crate::ui::InstallerView;
 
 actions!(xiii_installer, [Quit]);
 
-/// Command-line options, for unattended checks of the window.
+const USAGE: &str = "usage: xiii-installer [<game folder>] [--exit-after <seconds>]";
+
+/// Command-line options.
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
-    /// Quit this long after the window opened.
+    /// A game folder to check at once, as if it had been chosen.
+    pub folder: Option<PathBuf>,
+    /// Quit this long after the window opened (for unattended checks).
     pub exit_after: Option<Duration>,
 }
 
@@ -31,7 +36,9 @@ pub fn parse_options(args: &[String]) -> Result<Options> {
             }
             // Process serial numbers that older systems pass to apps.
             psn if psn.starts_with("-psn_") => {}
-            other => bail!("unknown option {other}\nusage: xiii-installer [--exit-after <seconds>]"),
+            other if other.starts_with('-') => bail!("unknown option {other}\n{USAGE}"),
+            folder if options.folder.is_none() => options.folder = Some(PathBuf::from(folder)),
+            _ => bail!("{USAGE}"),
         }
     }
     Ok(options)
@@ -69,13 +76,19 @@ pub fn run(options: Options) -> Result<()> {
             },
             |window, cx| cx.new(|cx| InstallerView::new(places, runtime, window, cx)),
         );
-        if let Err(error) = opened {
-            eprintln!("xiii-installer: opening the window failed: {error:#}");
-            cx.quit();
-            return;
-        }
+        let window = match opened {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("xiii-installer: opening the window failed: {error:#}");
+                cx.quit();
+                return;
+            }
+        };
         println!("xiii-installer: window open");
         cx.activate(true);
+        if let Some(folder) = options.folder {
+            window.update(cx, |view, _, cx| view.choose_folder(folder, cx)).ok();
+        }
 
         if let Some(delay) = options.exit_after {
             cx.spawn(async move |cx| {
@@ -105,7 +118,9 @@ mod tests {
             Some(Duration::from_millis(2500))
         );
         assert_eq!(parse_options(&strings(&["-psn_0_42"])).unwrap(), Options::default());
+        assert_eq!(parse_options(&strings(&["/Games/XIII"])).unwrap().folder, Some(PathBuf::from("/Games/XIII")));
         assert!(parse_options(&strings(&["--exit-after"])).is_err());
         assert!(parse_options(&strings(&["--bogus"])).is_err());
+        assert!(parse_options(&strings(&["/a", "/b"])).is_err());
     }
 }

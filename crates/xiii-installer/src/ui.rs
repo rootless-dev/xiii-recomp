@@ -96,10 +96,20 @@ impl InstallerView {
     }
 
     fn dispatch(&mut self, event: Event, cx: &mut Context<Self>) {
+        let before = self.model.screen.name();
         for effect in self.model.update(event) {
             self.carry_out(effect, cx);
         }
+        let after = self.model.screen.name();
+        if after != before {
+            println!("xiii-installer: {after} screen");
+        }
         cx.notify();
+    }
+
+    /// Takes `folder` as if the user had chosen it.
+    pub fn choose_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.dispatch(Event::FolderChosen(folder), cx);
     }
 
     /// A click handler that dispatches `event`.
