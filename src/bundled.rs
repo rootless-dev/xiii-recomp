@@ -121,7 +121,9 @@ pub fn show_alert(log: &Path, message: &str) -> Result<()> {
     alert.setInformativeText(&NSString::from_str(&alert_text(message, log)));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
     alert.addButtonWithTitle(&NSString::from_str("Show Log"));
-    if alert.runModal() == NSAlertSecondButtonReturn {
+    let response = alert.runModal();
+    eprintln!("xiii-recomp: error alert closed (response {response})");
+    if response == NSAlertSecondButtonReturn {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&log.to_string_lossy()));
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
     }
