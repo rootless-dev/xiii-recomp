@@ -1,0 +1,9 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+xiii-game = { version = "0.1.0", path = "../crates/xiii-game" }
+xiii-install = { version = "0.1.0", path = "../crates/xiii-install" }

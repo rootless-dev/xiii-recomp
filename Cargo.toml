@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/xiii-game", "crates/xiii-install", "crates/xiii-installer"]
+members = ["crates/xiii-game", "crates/xiii-install", "crates/xiii-installer", "xtask"]
 
 [package]
 name = "xiii-recomp"
