@@ -1,0 +1,11 @@
+[package]
+name = "xiii-installer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3"
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+xiii-game = { version = "0.1.0", path = "../xiii-game" }
+xiii-install = { version = "0.1.0", path = "../xiii-install" }
