@@ -550,9 +550,14 @@ impl Process {
         }
         // A fatal engine error ends in the C runtime's abort, many lines
         // after the engine logged it: repeat it as the last thing printed.
-        if let Some(error) = crate::runtime::backtrace::engine_error(self) {
+        let engine_error = crate::runtime::backtrace::engine_error(self);
+        if let Some(error) = &engine_error {
             let _ = std::io::Write::flush(&mut std::io::stdout());
             eprintln!("\nxiii-recomp: the game stopped on an engine error (exit code {code}):\n{error}\n");
+        }
+        if code != 0 {
+            let message = engine_error.unwrap_or_else(|| format!("The game ended with exit code {code}."));
+            crate::fatal::report(&message);
         }
         crate::host::shutdown();
         std::process::exit(code as i32)

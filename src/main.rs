@@ -2,11 +2,13 @@ mod analysis;
 mod app;
 mod audio;
 mod audio_test;
+mod bundled;
 mod cpu;
 mod d3d8;
 mod disasm;
 mod disc;
 mod extract;
+mod fatal;
 mod host;
 mod import_names;
 mod inventory;
@@ -24,7 +26,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use xiii_game::pe;
+use xiii_game::{layout, pe};
 
 const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents
@@ -87,17 +89,31 @@ const USAGE: &str = "usage:
                        undoes it); XIII_AUDIO=null keeps the audio
                        subsystem but sends its output nowhere
       XIII_RECOMP_DUMP_CODE=<dir> in the environment saves every block of
-                       run-time code, as lifted, into <dir>";
+                       run-time code, as lifted, into <dir>
+
+Inside a game app bundle (XIII.app/Contents/MacOS), started without a
+command, it runs the bundled game; any arguments are `run` options.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let result = match bundled::current_bundle().zip(bundled::launch_options(&args)) {
+        Some((bundle, options)) => run_bundled(&bundle, &options),
+        None => run(&args),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");
+            fatal::report(&format!("{error:#}"));
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_bundled(bundle: &Path, options: &[String]) -> Result<()> {
+    let game = bundled::start(bundle)?;
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    run_game(&game, &options)
 }
 
 fn run(args: &[String]) -> Result<()> {
@@ -139,6 +155,7 @@ fn run(args: &[String]) -> Result<()> {
         ["window-test", seconds] => window_test::run(seconds.parse()?),
         ["audio-test"] => audio_test::run(),
         ["run", game, rest @ ..] => run_game(Path::new(game), rest),
+        [bundled::ALERT_COMMAND, log, message] => bundled::show_alert(Path::new(log), message),
         _ => bail!("{USAGE}"),
     }
 }
@@ -151,8 +168,7 @@ fn seconds(value: Option<&&str>) -> Result<Duration> {
 fn run_game(game: &Path, args: &[&str]) -> Result<()> {
     let mut session = app::Options::default();
     let options = &mut session.run;
-    let mut data = std::env::var_os("HOME")
-        .map(|home| Path::new(&home).join("Library/Application Support/xiii-recomp"));
+    let mut data = layout::home().map(|home| layout::data_dir(&home));
     let mut screenshot = None;
     let mut after = Duration::ZERO;
     let mut screenshot_exit = false;

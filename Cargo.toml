@@ -33,3 +33,4 @@ xiii-game = { version = "0.1.0", path = "crates/xiii-game" }
 
 [dev-dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["decoder", "std", "instr_info", "fast_fmt", "intel", "code_asm"] }
+xiii-install = { path = "crates/xiii-install" }

@@ -23,6 +23,8 @@ pub fn fatal(message: impl Display) -> ! {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "xiii-recomp: fatal: {message}");
     let _ = err.flush();
+    drop(err);
+    crate::fatal::report(&message.to_string());
     std::process::exit(FATAL_EXIT_CODE)
 }
 

@@ -76,6 +76,7 @@ pub fn run(game: &Path, mut options: Options) -> Result<()> {
             }
             Err(error) => {
                 eprintln!("error: {error:#}");
+                crate::fatal::report(&format!("{error:#}"));
                 1
             }
         };

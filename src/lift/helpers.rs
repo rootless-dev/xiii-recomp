@@ -282,6 +282,7 @@ pub extern "C" fn xiii_interrupt(_cpu: *mut Cpu, eip: u32, vector: u32) {
 
 fn fatal(message: &str) -> ! {
     eprintln!("xiii-recomp: guest fault: {message}");
+    crate::fatal::report(&format!("Guest fault: {message}"));
     std::process::abort();
 }
 
