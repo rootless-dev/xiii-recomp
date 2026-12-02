@@ -14,7 +14,6 @@ mod ishield;
 mod lift;
 mod loader;
 mod mem;
-mod pe;
 mod runtime;
 mod sector_scan;
 mod win32;
@@ -25,6 +24,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use xiii_game::pe;
 
 const USAGE: &str = "usage:
   xiii-recomp list <discs-dir>               list disc and cabinet contents

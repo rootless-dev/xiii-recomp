@@ -1,0 +1,11 @@
+[package]
+name = "xiii-game"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Builders of synthetic game files for other crates' tests.
+test-support = []
+
+[dependencies]
+anyhow = "1.0.105"

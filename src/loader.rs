@@ -37,27 +37,7 @@ pub trait HostImports: Send + Sync {
     fn dlls(&self) -> BTreeSet<String>;
 }
 
-/// Every module shipped on the discs that runs as recompiled guest code.
-pub const GAME_MODULES: &[&str] = &[
-    "XIII.exe",
-    "Core.dll",
-    "Engine.dll",
-    "D3DDrv.dll",
-    "WinDrv.dll",
-    "Window.dll",
-    "GUI.dll",
-    "HXAudio.dll",
-    "IpDrv.dll",
-    "Xiii.dll",
-    "XIDPawn.dll",
-    "XIDCine.dll",
-    "XIIIMP.dll",
-    "UWeb.dll",
-    "binkw32.dll",
-    "msvcr70.dll",
-    "msvci70.dll",
-    "MSVCRT.dll",
-];
+pub use xiii_game::{GAME_MODULES, find_file_nocase};
 
 /// System DLLs that exist as pseudo-modules even when no import names them.
 const SYSTEM_DLLS: &[&str] = &[
@@ -585,19 +565,6 @@ fn fake_pe_header(base: u32) -> Vec<u8> {
     h[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
     h[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
     h
-}
-
-/// Finds `name` in `dir` regardless of case.
-pub fn find_file_nocase(dir: &Path, name: &str) -> Option<PathBuf> {
-    let exact = dir.join(name);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
 }
 
 #[cfg(test)]

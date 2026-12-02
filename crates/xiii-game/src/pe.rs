@@ -10,6 +10,28 @@ const SECTION_EXECUTE: u32 = 0x2000_0000;
 const SECTION_WRITE: u32 = 0x8000_0000;
 const FILE_DLL: u16 = 0x2000;
 const RELOC_HIGHLOW: u16 = 3;
+const DIRECTORY_RESOURCE: usize = 2;
+
+/// Resource type of one icon image.
+pub const RT_ICON: u16 = 3;
+/// Resource type of an icon group (the directory of an icon's images).
+pub const RT_GROUP_ICON: u16 = 14;
+
+/// A resource type, name or language: a number or a string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceId {
+    Id(u16),
+    Name(String),
+}
+
+/// One leaf of the resource directory.
+#[derive(Clone, Debug)]
+pub struct Resource {
+    pub kind: ResourceId,
+    pub name: ResourceId,
+    pub language: u16,
+    pub data: Vec<u8>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Section {
@@ -191,6 +213,85 @@ impl Image {
         u32_at(&self.data, rva as usize)
     }
 
+    /// Whether the image imports `symbol` by name from `dll` (both compared
+    /// without regard to case; `dll` without its extension also matches).
+    pub fn imports_symbol(&self, dll: &str, symbol: &str) -> bool {
+        let wanted = dll.trim_end_matches(".dll").trim_end_matches(".DLL");
+        self.imports.iter().any(|import| {
+            let name = import.dll.rsplit_once('.').map_or(import.dll.as_str(), |(stem, _)| stem);
+            name.eq_ignore_ascii_case(wanted)
+                && matches!(&import.symbol, ImportSymbol::Name(s) if s.eq_ignore_ascii_case(symbol))
+        })
+    }
+
+    /// Every leaf of the resource directory, in directory order. Images
+    /// without one (or built from memory) have none.
+    pub fn resources(&self) -> Result<Vec<Resource>> {
+        let Some((rva, _)) = header_directory(&self.data, DIRECTORY_RESOURCE)? else {
+            return Ok(Vec::new());
+        };
+        if rva == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for (kind, types) in self.resource_level(rva, 0)? {
+            let ResourceNode::Directory(names) = types else { continue };
+            for (name, languages) in self.resource_level(rva, names)? {
+                let ResourceNode::Directory(languages) = languages else { continue };
+                for (language, leaf) in self.resource_level(rva, languages)? {
+                    let ResourceNode::Leaf(entry) = leaf else { continue };
+                    let data_rva = self.u32(rva + entry)?;
+                    let size = self.u32(rva + entry + 4)?;
+                    let language = match language {
+                        ResourceId::Id(id) => id,
+                        ResourceId::Name(_) => 0,
+                    };
+                    out.push(Resource {
+                        kind: kind.clone(),
+                        name: name.clone(),
+                        language,
+                        data: self.bytes(data_rva, size as usize)?.to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entries of the resource directory table at `offset` from the
+    /// start of the resource section `base`.
+    fn resource_level(&self, base: u32, offset: u32) -> Result<Vec<(ResourceId, ResourceNode)>> {
+        let table = base + offset;
+        let named = u16_at(&self.data, table as usize + 12)? as u32;
+        let ids = u16_at(&self.data, table as usize + 14)? as u32;
+        ensure!(named + ids <= 4096, "{}: implausible resource directory", self.name);
+        let mut entries = Vec::with_capacity((named + ids) as usize);
+        for i in 0..named + ids {
+            let entry = table + 16 + i * 8;
+            let name = self.u32(entry)?;
+            let target = self.u32(entry + 4)?;
+            let id = if name & 0x8000_0000 != 0 {
+                let at = base + (name & 0x7fff_ffff);
+                let len = u16_at(&self.data, at as usize)? as usize;
+                let units: Vec<u16> = self
+                    .bytes(at + 2, len * 2)?
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                ResourceId::Name(String::from_utf16_lossy(&units))
+            } else {
+                ResourceId::Id(name as u16)
+            };
+            let node = if target & 0x8000_0000 != 0 {
+                ResourceNode::Directory(target & 0x7fff_ffff)
+            } else {
+                ResourceNode::Leaf(target)
+            };
+            entries.push((id, node));
+        }
+        Ok(entries)
+    }
+
     pub fn cstr(&self, rva: u32) -> Result<String> {
         let tail = self.data.get(rva as usize..).context("string out of image")?;
         let end = tail.iter().position(|&b| b == 0).context("unterminated string")?;
@@ -294,6 +395,31 @@ impl Image {
         }
         Ok(())
     }
+}
+
+/// An entry of a resource directory table: a deeper table, or the offset
+/// of a data entry (both relative to the start of the resource section).
+enum ResourceNode {
+    Directory(u32),
+    Leaf(u32),
+}
+
+/// Data directory `index` of the PE headers at the start of `data`, or
+/// `None` when `data` does not start with PE headers.
+fn header_directory(data: &[u8], index: usize) -> Result<Option<(u32, u32)>> {
+    if data.get(..2) != Some(b"MZ") {
+        return Ok(None);
+    }
+    let pe = u32_at(data, 0x3c)? as usize;
+    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Ok(None);
+    }
+    let opt = pe + 24;
+    if index >= u32_at(data, opt + 92)? as usize {
+        return Ok(None);
+    }
+    let p = opt + 96 + index * 8;
+    Ok(Some((u32_at(data, p)?, u32_at(data, p + 4)?)))
 }
 
 fn u16_at(data: &[u8], offset: usize) -> Result<u16> {
